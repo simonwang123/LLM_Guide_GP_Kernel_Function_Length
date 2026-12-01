@@ -23,6 +23,7 @@ from typing import Mapping, Sequence
 import numpy as np
 from geostudio_automation.geometry import build_geometry
 from geostudio_automation.model import DesignVariables, GeometryError
+from geostudio_automation.sampling import point_key
 from geostudio_automation.template import TemplateArchive
 from geostudio_automation.xml_model import GeoStudioXmlModel
 from scipy.linalg import solve_triangular
@@ -1025,9 +1026,20 @@ def optimize_acquisition(
     cached_global_unit: np.ndarray | None = None,
     cached_global_namespace: Mapping[str, np.ndarray] | None = None,
     cached_global_cost: np.ndarray | None = None,
+    constraint_limits: Mapping[str, float] = DEFAULT_CONSTRAINT_LIMITS,
+    cost_weights: Mapping[str, float] = DEFAULT_COST_WEIGHTS,
+    excluded_points: frozenset[tuple[float, ...]] = frozenset(),
 ) -> tuple[np.ndarray, float, dict]:
     """Optimize DA-LCAF via hybrid batch screening followed by derivative-free Powell polish."""
     guide = guidance or AcquisitionGuidance()
+    scoring_options = {
+        "geometry_eval": geometry_eval,
+        "scaling": scaling,
+        "best_feasible_cost": best_feasible_cost,
+        "guidance": guide,
+        "constraint_limits": constraint_limits,
+        "cost_weights": cost_weights,
+    }
     has_cached_global = (
         cached_global_unit is not None
         and cached_global_namespace is not None
@@ -1039,10 +1051,7 @@ def optimize_acquisition(
         global_scores = score_candidates(
             global_unit,
             surrogates,
-            geometry_eval=geometry_eval,
-            scaling=scaling,
-            best_feasible_cost=best_feasible_cost,
-            guidance=guide,
+            **scoring_options,
             precomputed_valid_mask=np.ones(len(global_unit), dtype=bool),
             precomputed_namespace=cached_global_namespace,
             precomputed_cost=cached_global_cost,
@@ -1059,10 +1068,7 @@ def optimize_acquisition(
             local_scores = score_candidates(
                 local_cands,
                 surrogates,
-                geometry_eval=geometry_eval,
-                scaling=scaling,
-                best_feasible_cost=best_feasible_cost,
-                guidance=guide,
+                **scoring_options,
                 fixed_scales=global_scores.normalization_scales,
             )
             pool_x = np.vstack([global_unit[global_scores.valid_indices], local_cands[local_scores.valid_indices]])
@@ -1087,17 +1093,17 @@ def optimize_acquisition(
         batch_scores = score_candidates(
             cands,
             surrogates,
-            geometry_eval=geometry_eval,
-            scaling=scaling,
-            best_feasible_cost=best_feasible_cost,
-            guidance=guide,
+            **scoring_options,
         )
         pool_x = cands[batch_scores.valid_indices]
         pool_s = batch_scores.combined_score[batch_scores.valid_indices]
         fixed_scales = batch_scores.normalization_scales
 
+    if excluded_points:
+        unused = [point_key(row) not in excluded_points for row in pool_x]
+        pool_x, pool_s = pool_x[unused], pool_s[unused]
     if len(pool_x) == 0:
-        raise ValueError("no geometrically valid candidate found in acquisition batch")
+        raise ValueError("no unused geometrically valid candidate found in acquisition batch")
 
     order = np.argsort(-pool_s, kind="stable")
     best_x = pool_x[order[0]].copy()
@@ -1116,13 +1122,12 @@ def optimize_acquisition(
         clipped = np.clip(vec, 0.0, 1.0)
         # Penalize out-of-box steps softly so Powell stays inside [0, 1]^8.
         box_penalty = float(np.sum((vec - clipped) ** 2))
+        if excluded_points and point_key(clipped) in excluded_points:
+            return 1e6 + box_penalty * 1e4
         res = score_candidates(
             clipped.reshape(1, -1),
             surrogates,
-            geometry_eval=geometry_eval,
-            scaling=scaling,
-            best_feasible_cost=best_feasible_cost,
-            guidance=guide,
+            **scoring_options,
             fixed_scales=fixed_scales,
         )
         if not res.valid_mask[0]:
@@ -1139,13 +1144,12 @@ def optimize_acquisition(
                 options={"maxfev": polish_maxfev, "xtol": 1e-3, "ftol": 1e-4},
             )
             cand_x = np.clip(np.asarray(opt.x, dtype=float), 0.0, 1.0)
+            if excluded_points and point_key(cand_x) in excluded_points:
+                continue
             scored = score_candidates(
                 cand_x.reshape(1, -1),
                 surrogates,
-                geometry_eval=geometry_eval,
-                scaling=scaling,
-                best_feasible_cost=best_feasible_cost,
-                guidance=guide,
+                **scoring_options,
                 fixed_scales=fixed_scales,
             )
             if scored.valid_mask[0] and float(scored.combined_score[0]) > best_score:
@@ -1155,10 +1159,7 @@ def optimize_acquisition(
     final = score_candidates(
         best_x.reshape(1, -1),
         surrogates,
-        geometry_eval=geometry_eval,
-        scaling=scaling,
-        best_feasible_cost=best_feasible_cost,
-        guidance=guide,
+        **scoring_options,
         fixed_scales=fixed_scales,
     )
     if not final.valid_mask[0]:

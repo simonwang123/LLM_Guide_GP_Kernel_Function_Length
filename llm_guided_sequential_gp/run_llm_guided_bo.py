@@ -9,6 +9,8 @@ Connects all four modules into one strictly causal, resumable pipeline supportin
    SCBO dynamic trust-region sizing/restarts, Powell local refinement, and No-Harm
    pre/post-FEM audit. Pauses atomically after exporting ``pending_candidate.json``
    and ``fem_result_template.json`` and resumes cleanly via ``--fem-result-json``.
+3. geostudio: runs the same continuous BO steps with serial GeoStudio evaluation,
+   persistent budget accounting, and cache-based recovery.
 """
 
 from __future__ import annotations
@@ -16,15 +18,19 @@ from __future__ import annotations
 import argparse
 import csv
 from dataclasses import asdict, dataclass, field
+from functools import partial
 import json
 import math
 from pathlib import Path
+import sys
 import time
 from typing import Any, Mapping, Sequence
 
 import numpy as np
 from scipy.linalg import cho_solve
 from threadpoolctl import threadpool_limits
+
+from geostudio_automation.sampling import point_key
 
 if __package__:
     from . import sequential_gp_acquisition as acq
@@ -285,6 +291,9 @@ def ensure_immutable_run_config(root: Path, config: Mapping[str, Any]) -> None:
 def load_ordered_observations(
     dataset_csv: Path,
     history_csv: Path | None,
+    *,
+    limit: int | None = None,
+    use_dataset_cost: bool = True,
 ) -> list[dict[str, Any]]:
     """Load observations with design variables, responses, cost, and feasibility."""
     with Path(dataset_csv).open("r", encoding="utf-8-sig", newline="") as f:
@@ -297,14 +306,15 @@ def load_ordered_observations(
         ordered_ids = [(did, "dataset", str(idx)) for idx, did in enumerate(ds_rows)]
 
     records: list[dict[str, Any]] = []
-    for did, phase, attempt in ordered_ids:
+    for did, phase, attempt in ordered_ids[:limit]:
         raw = ds_rows[did]
         rec: dict[str, Any] = {"design_id": did, "phase": phase, "attempt": attempt}
         for var in gp.VARIABLES:
             rec[var] = float(raw[var])
         for resp in gp.RESPONSES:
             rec[resp] = float(raw[resp])
-        rec["cost_per_m"] = float(raw["cost_per_m"])
+        if use_dataset_cost:
+            rec["cost_per_m"] = float(raw["cost_per_m"])
         feas = all(rec[resp] <= acq.DEFAULT_CONSTRAINT_LIMITS[resp] for resp in gp.RESPONSES)
         rec["feasible"] = feas
         records.append(rec)
@@ -671,6 +681,9 @@ def _run_bo_guidance_trigger(
     bo_replies_dir: Path | None,
     api: evolution.ApiSettings | None,
     allow_missing_reply_skip: bool,
+    constraint_limits: Mapping[str, float] = acq.DEFAULT_CONSTRAINT_LIMITS,
+    strict_constraints: frozenset[str] = frozenset(),
+    cost_weights: Mapping[str, float] = acq.DEFAULT_COST_WEIGHTS,
 ) -> tuple[bo_guide.GuidanceState, bool, list[str], dict[str, Any]]:
     """Run causal Module 2 trigger, prompt rendering, reply validation, and state update."""
     n = len(revealed_rows)
@@ -700,6 +713,9 @@ def _run_bo_guidance_trigger(
             feasible_flags=feasible,
             train_namespace=ns_train,
             trigger_reasons=reasons,
+            constraint_limits=constraint_limits,
+            strict_constraints=strict_constraints,
+            cost_weights=cost_weights,
             surrogate_health=surrogate_health,
             near_miss_notes=near_miss_notes,
             current_guidance=state.guidance,
@@ -1094,6 +1110,13 @@ def run_continuous_fem_step(
     ref_ns: dict[str, np.ndarray],
     scaling: candidates.ReferenceFeatureScaling,
     fem_result_json: Path | None = None,
+    fem_result: Mapping[str, Any] | None = None,
+    fem_failure: str | None = None,
+    propose_next: bool = True,
+    run_settings: Mapping[str, Any] | None = None,
+    constraint_limits: Mapping[str, float] = acq.DEFAULT_CONSTRAINT_LIMITS,
+    strict_constraints: frozenset[str] = frozenset(),
+    cost_weights: Mapping[str, float] = acq.DEFAULT_COST_WEIGHTS,
     bo_replies_dir: Path | None = None,
     feat_replies_dir: Path | None = None,
     api: evolution.ApiSettings | None = None,
@@ -1102,25 +1125,29 @@ def run_continuous_fem_step(
     polish_maxfev: int = 40,
     seed: int = 2026,
 ) -> dict[str, Any]:
-    """Advance one continuous 8D BO iteration, pausing cleanly for external FEM evaluation."""
+    """Commit an external FEM result and optionally propose the next design."""
+    if sum(value is not None for value in (fem_result_json, fem_result, fem_failure)) > 1:
+        raise ValueError("provide only one FEM result or failure")
+    if fem_result_json is not None:
+        fem_result = gp.read_json(fem_result_json)
+    has_submission = fem_result is not None or fem_failure is not None
+    automated = run_settings is not None
     output_root.mkdir(parents=True, exist_ok=True)
     ckpt_path = output_root / "bo_state.json"
     pending_path = output_root / "pending_candidate.json"
-    ref_unit = acq.physical_to_unit(
-        np.column_stack([ref_ns[var] for var in gp.VARIABLES])
-    )
-    ref_cost = acq.analytic_cost_per_m(ref_ns)
+    template_path = output_root / "fem_result_template.json"
 
     ensure_immutable_run_config(
         output_root,
         {
-            "mode": "continuous_fem",
+            "mode": "geostudio" if automated else "continuous_fem",
             "arm": arm.name,
             "feature_mode": arm.feature_mode,
             "kappa_method": arm.kappa_method,
             "enable_module2_llm": arm.enable_module2_llm,
             "enable_module3": arm.enable_module3,
             "enable_scbo_tr": arm.enable_scbo_tr,
+            **(run_settings or {}),
         },
     )
 
@@ -1134,6 +1161,10 @@ def run_continuous_fem_step(
         last_feat_trigger = ckpt.get("last_feature_trigger")
         step_counter = int(ckpt["step_counter"])
         step_history = list(ckpt["step_history"])
+        pending = ckpt.get("pending_candidate")
+        if "pending_candidate" not in ckpt and pending_path.is_file():
+            pending = gp.read_json(pending_path)
+            step_counter = max(step_counter, int(pending["step_index"]))
     else:
         records = [dict(r) for r in seed_records]
         _, _, _, init_costs, init_feas = _observations_to_arrays(records)
@@ -1151,6 +1182,9 @@ def run_continuous_fem_step(
         last_feat_trigger = None
         step_counter = 0
         step_history = []
+        pending = None
+
+    def save_checkpoint() -> None:
         evolution.write_json(
             ckpt_path,
             {
@@ -1162,86 +1196,114 @@ def run_continuous_fem_step(
                 "last_feature_trigger": last_feat_trigger,
                 "step_counter": step_counter,
                 "step_history": step_history,
+                "pending_candidate": pending,
             },
         )
 
-    # 1. If a candidate is pending FEM results, consume submission or pause idempotently.
-    if not pending_path.is_file() and fem_result_json is not None:
-        raise ValueError(f"cannot submit --fem-result-json without pending candidate at {pending_path}")
-    if pending_path.is_file():
-        pending = gp.read_json(pending_path)
-        if fem_result_json is None:
-            return {
-                "status": "awaiting_fem_evaluation",
+    def publish_pending(candidate: Mapping[str, Any]) -> dict[str, Any]:
+        if not pending_path.is_file() or not template_path.is_file():
+            evolution.write_json(template_path, {
+                "design_id": candidate["design_id"],
+                **{r: None for r in gp.RESPONSES},
+                "_instructions": "Fill numeric FEM displacement responses (meters) and resume with --fem-result-json.",
+            })
+            evolution.write_json(pending_path, dict(candidate))
+        return {
+            "status": "awaiting_fem_evaluation",
+            "step_index": int(candidate["step_index"]),
+            "design_id": candidate["design_id"],
+            "selected_source": candidate["selected_source"],
+            "analytic_cost_per_m": round(float(candidate["analytic_cost_per_m"]), 2),
+            "pending_candidate_path": str(pending_path),
+            "fem_template_path": str(template_path),
+        }
+
+    if not ckpt_path.is_file():
+        save_checkpoint()
+    if pending is None:
+        pending_path.unlink(missing_ok=True)
+        if has_submission:
+            raise ValueError(f"cannot submit a FEM result without a pending candidate at {pending_path}")
+    elif not has_submission:
+        return publish_pending(pending)
+    else:
+        step_index = int(pending["step_index"])
+        step_dir = output_root / "steps" / f"step_{step_index:04d}"
+        if fem_failure is not None:
+            step_entry = {
+                "step_index": step_index,
                 "design_id": pending["design_id"],
-                "pending_candidate_path": str(pending_path),
-                "step_index": int(pending["step_index"]),
+                "selected_source": pending["selected_source"],
+                "design_unit": pending["design_unit"],
+                "status": "failed",
+                "error": fem_failure,
             }
-
-        raw_fem = gp.read_json(fem_result_json)
-        fem_resps = _validate_fem_submission(raw_fem, pending["design_id"])
-        cand_cost = float(pending["analytic_cost_per_m"])
-        cand_feas = all(fem_resps[r] <= acq.DEFAULT_CONSTRAINT_LIMITS[r] for r in gp.RESPONSES)
-        new_rec: dict[str, Any] = {
-            "design_id": pending["design_id"],
-            "phase": "continuous_fem",
-            "attempt": str(pending["step_index"]),
-            **pending["design_physical"],
-            **fem_resps,
-            "cost_per_m": cand_cost,
-            "feasible": cand_feas,
-        }
-        records.append(new_rec)
-        tr_state, tr_info = acq.update_trust_region(
-            tr_state, cost=cand_cost, feasible=cand_feas, config=arm.tr_config
-        )
-        guidance_state, outcome_info = (
-            bo_guide.record_evaluation_outcome(
-                guidance_state,
-                feasible=cand_feas,
-                selected_source=pending["selected_source"],
-                no_harm_config=arm.no_harm_config,
+            evolution.write_json(step_dir / "fem_failure.json", step_entry)
+        else:
+            assert fem_result is not None
+            fem_resps = _validate_fem_submission(fem_result, pending["design_id"])
+            cand_cost = float(pending["analytic_cost_per_m"])
+            cand_feas = all(
+                fem_resps[r] < constraint_limits[r] if r in strict_constraints
+                else fem_resps[r] <= constraint_limits[r]
+                for r in gp.RESPONSES
             )
-            if arm.enable_module2_llm
-            else (guidance_state, {"fallback_triggered": False, "effective_beta": 0.0})
-        )
-        step_entry = {
-            "step_index": int(pending["step_index"]),
-            "design_id": pending["design_id"],
-            "cost_per_m": round(cand_cost, 2),
-            "feasible": cand_feas,
-            "selected_source": pending["selected_source"],
-            "tr_event": tr_info["event"],
-            "tr_half_width_after": tr_info["half_width"],
-            "fallback_triggered": outcome_info["fallback_triggered"],
-            "effective_beta_after": outcome_info["effective_beta"],
-        }
+            new_rec: dict[str, Any] = {
+                "design_id": pending["design_id"],
+                "phase": "continuous_fem",
+                "attempt": str(pending["step_index"]),
+                **pending["design_physical"],
+                **fem_resps,
+                "cost_per_m": cand_cost,
+                "feasible": cand_feas,
+            }
+            records.append(new_rec)
+            tr_state, tr_info = acq.update_trust_region(
+                tr_state, cost=cand_cost, feasible=cand_feas, config=arm.tr_config
+            )
+            guidance_state, outcome_info = (
+                bo_guide.record_evaluation_outcome(
+                    guidance_state,
+                    feasible=cand_feas,
+                    selected_source=pending["selected_source"],
+                    no_harm_config=arm.no_harm_config,
+                )
+                if arm.enable_module2_llm
+                else (guidance_state, {"fallback_triggered": False, "effective_beta": 0.0})
+            )
+            step_entry = {
+                "step_index": step_index,
+                "status": "succeeded",
+                "design_id": pending["design_id"],
+                "cost_per_m": round(cand_cost, 2),
+                "feasible": cand_feas,
+                "selected_source": pending["selected_source"],
+                "tr_event": tr_info["event"],
+                "tr_half_width_after": tr_info["half_width"],
+                "fallback_triggered": outcome_info["fallback_triggered"],
+                "effective_beta_after": outcome_info["effective_beta"],
+            }
+            evolution.write_json(step_dir / "fem_evaluation.json", {**new_rec, **tr_info, **outcome_info})
         step_history.append(step_entry)
-        step_dir = output_root / "steps" / f"step_{int(pending['step_index']):04d}"
-        evolution.write_json(step_dir / "fem_evaluation.json", {**new_rec, **tr_info, **outcome_info})
-        pending_path.unlink()
-        evolution.write_json(
-            ckpt_path,
-            {
-                "records": records,
-                "active_features": active_map,
-                "challenger_features": challenger_map,
-                "trust_region": trust_region_to_dict(tr_state),
-                "guidance_state": guidance_state_to_dict(guidance_state),
-                "last_feature_trigger": last_feat_trigger,
-                "step_counter": step_counter,
-                "step_history": step_history,
-            },
-        )
+        pending = None
+        save_checkpoint()
+        pending_path.unlink(missing_ok=True)
 
-    # 2. Generate next continuous candidate for FEM evaluation.
+    if not propose_next:
+        return {"status": "ready_for_candidate", "step_index": step_counter}
+
+    ref_unit = acq.physical_to_unit(
+        np.column_stack([ref_ns[var] for var in gp.VARIABLES])
+    )
+    ref_cost = acq.analytic_cost_per_m(ref_ns, weights=cost_weights)
+
     next_step = step_counter + 1
     step_dir = output_root / "steps" / f"step_{next_step:04d}"
     step_dir.mkdir(parents=True, exist_ok=True)
 
     x_phys, x_unit, y, costs, feas = _observations_to_arrays(records)
     _, ns_tr, _ = geom_eval.evaluate_batch(x_unit, design_ids=[r["design_id"] for r in records])
-    costs = acq.analytic_cost_per_m(ns_tr)
+    costs = acq.analytic_cost_per_m(ns_tr, weights=cost_weights)
     best_feas_cost = float(np.min(costs[feas])) if np.any(feas) else None
 
     active_map, challenger_map, new_near_miss, near_miss_notes, last_feat_trigger = maybe_run_feature_evolution(
@@ -1291,21 +1353,31 @@ def run_continuous_fem_step(
         bo_replies_dir=bo_replies_dir,
         api=api,
         allow_missing_reply_skip=False,
+        constraint_limits=constraint_limits,
+        strict_constraints=strict_constraints,
+        cost_weights=cost_weights,
     )
     if trig_info.get("status") == "awaiting_reply":
         return {
             "status": "awaiting_bo_reply",
             "step_index": next_step,
             "trigger_reasons": trig_reasons,
+            "reply_status": trig_info["meta"],
             "prompt_path": str(step_dir / "bo_guidance" / "prompt.md"),
             "reply_expected_path": str(step_dir / "bo_guidance" / "reply.json"),
         }
 
     tr_centers = (
-        acq.select_tr_centers(x_unit, y, costs, feas, config=arm.tr_config)
+        acq.select_tr_centers(x_unit, y, costs, feas, config=arm.tr_config, constraint_limits=constraint_limits)
         if arm.enable_scbo_tr else None
     )
     eff_state = _effective_guidance_state(arm, guidance_state)
+    excluded_points = frozenset()
+    if automated:
+        excluded_points = frozenset(point_key(point) for point in x_unit) | frozenset(
+            point_key(np.asarray(entry["design_unit"])) for entry in step_history
+            if entry.get("status") == "failed"
+        )
     u_sel, source, audit = bo_guide.select_with_no_harm_audit(
         surrogates=specs,
         geometry_eval=geom_eval,
@@ -1323,60 +1395,45 @@ def run_continuous_fem_step(
         cached_global_unit=ref_unit,
         cached_global_namespace=ref_ns,
         cached_global_cost=ref_cost,
+        constraint_limits=constraint_limits,
+        cost_weights=cost_weights,
+        excluded_points=excluded_points,
     )
     valid_m, cand_ns, errs = geom_eval.evaluate_batch(u_sel.reshape(1, -1))
     if not valid_m[0]:
         raise RuntimeError(f"selected candidate unexpectedly invalid: {errs[0]}")
 
     phys_vec = acq.unit_to_physical(u_sel.reshape(1, -1))[0]
-    design_phys = {v: round(float(phys_vec[j]), 6) for j, v in enumerate(gp.VARIABLES)}
-    cand_cost = float(acq.analytic_cost_per_m(cand_ns)[0])
+    design_phys = {
+        v: float(phys_vec[j]) if automated else round(float(phys_vec[j]), 6)
+        for j, v in enumerate(gp.VARIABLES)
+    }
+    cand_cost = float(acq.analytic_cost_per_m(cand_ns, weights=cost_weights)[0])
     design_id = f"bo_cand_{next_step:04d}"
+    if automated:
+        observed_ids = {row["design_id"] for row in records}
+        while design_id in observed_ids:
+            design_id += "_new"
 
     next_payload = {
         "step_index": next_step,
         "design_id": design_id,
         "selected_source": source,
-        "design_unit": [round(float(v), 6) for v in u_sel],
+        "design_unit": [float(v) if automated else round(float(v), 6) for v in u_sel],
         "design_physical": design_phys,
-        "analytic_cost_per_m": round(cand_cost, 4),
+        "analytic_cost_per_m": cand_cost if automated else round(cand_cost, 4),
         "geometric_primitives": {k: round(float(v[0]), 6) for k, v in cand_ns.items() if k in acq.DEFAULT_COST_WEIGHTS or k in {"A_tot", "A_ds_shell", "B_bot", "W_sec_mean"}},
         "tr_half_width": float(tr_state.half_width),
         "trigger_fired": trig_fired,
         "trigger_reasons": trig_reasons,
         "audit": audit,
     }
-    fem_template = {
-        "design_id": design_id,
-        **{r: None for r in gp.RESPONSES},
-        "_instructions": "Fill numeric FEM displacement responses (meters) and resume with --fem-result-json.",
-    }
     evolution.write_json(step_dir / "next_candidate.json", next_payload)
     evolution.write_json(step_dir / "acquisition_decision.json", {"audit": audit, "trigger": trig_info})
-    evolution.write_json(output_root / "fem_result_template.json", fem_template)
-    evolution.write_json(pending_path, next_payload)
-    evolution.write_json(
-        ckpt_path,
-        {
-            "records": records,
-            "active_features": active_map,
-            "challenger_features": challenger_map,
-            "trust_region": trust_region_to_dict(tr_state),
-            "guidance_state": guidance_state_to_dict(guidance_state),
-            "last_feature_trigger": last_feat_trigger,
-            "step_counter": next_step,
-            "step_history": step_history,
-        },
-    )
-    return {
-        "status": "awaiting_fem_evaluation",
-        "step_index": next_step,
-        "design_id": design_id,
-        "selected_source": source,
-        "analytic_cost_per_m": round(cand_cost, 2),
-        "pending_candidate_path": str(pending_path),
-        "fem_template_path": str(output_root / "fem_result_template.json"),
-    }
+    pending = next_payload
+    step_counter = next_step
+    save_checkpoint()
+    return publish_pending(pending)
 
 
 def _build_api_settings(args: argparse.Namespace) -> evolution.ApiSettings | None:
@@ -1404,12 +1461,14 @@ def _build_api_settings(args: argparse.Namespace) -> evolution.ApiSettings | Non
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("pool_replay", "ablation", "continuous_fem"), default="ablation")
+    parser.add_argument("--mode", choices=("pool_replay", "ablation", "continuous_fem", "geostudio"), default="ablation")
+    parser.add_argument("--geostudio-config", type=Path, help="Engineering configuration JSON for GeoStudio mode")
+    parser.add_argument("--simulate", action="store_true", help="Use synthetic FEM responses in GeoStudio mode")
     parser.add_argument("--dataset-csv", type=Path, default=DEFAULT_DATASET_CSV)
-    parser.add_argument("--history-csv", type=Path, default=DEFAULT_HISTORY_CSV)
-    parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
-    parser.add_argument("--initial-count", type=int, default=gp.INITIAL_COUNT)
-    parser.add_argument("--budget-steps", type=int, default=40)
+    parser.add_argument("--history-csv", type=Path)
+    parser.add_argument("--output-root", type=Path)
+    parser.add_argument("--initial-count", type=int)
+    parser.add_argument("--budget-steps", type=int, help="Adaptive evaluation budget in GeoStudio mode")
     parser.add_argument("--arm", choices=("std8d_cei", "da_lcaf_m1m3", "da_lcaf_full"), default="da_lcaf_full")
     parser.add_argument(
         "--ablation-arms",
@@ -1420,7 +1479,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--feature-mode",
         choices=("none", "static_t20", "evolving_offline", "evolving_live"),
-        default="static_t20",
     )
     parser.add_argument("--kappa-method", choices=("loo_analytic", "cv5"), default="loo_analytic")
     parser.add_argument("--restarts", type=int, default=2)
@@ -1436,7 +1494,71 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--timeout", type=float, default=300.0)
     args = parser.parse_args(argv)
 
+    auto = args.mode == "geostudio"
+    if args.feature_mode is None:
+        args.feature_mode = "static_t20"
+        if auto and args.model:
+            args.feature_mode = "evolving_live"
+        elif auto and args.feature_replies_dir:
+            args.feature_mode = "evolving_offline"
+    if args.history_csv is None and (not auto or args.dataset_csv == DEFAULT_DATASET_CSV):
+        args.history_csv = DEFAULT_HISTORY_CSV
     api = _build_api_settings(args)
+    if auto:
+        if args.geostudio_config is None:
+            parser.error("--mode geostudio requires --geostudio-config")
+        if args.fem_result_json is not None:
+            parser.error("--mode geostudio obtains FEM responses from its evaluator")
+        if args.arm != "std8d_cei" and args.feature_mode == "evolving_live" and api is None:
+            parser.error("evolving_live requires --model")
+        if __package__:
+            from .geostudio_bo import run_geostudio_loop
+        else:
+            from geostudio_bo import run_geostudio_loop
+        from geostudio_automation.optimization_config import ExperimentConfig
+
+        config = ExperimentConfig.from_json(args.geostudio_config)
+        initial_count = config.initial_samples if args.initial_count is None else args.initial_count
+        budget_steps = config.adaptive_budget if args.budget_steps is None else args.budget_steps
+        if initial_count < 2 or budget_steps < 0:
+            parser.error("GeoStudio mode requires at least two seed observations and a non-negative budget")
+        seed_records = load_ordered_observations(
+            args.dataset_csv, args.history_csv, limit=initial_count, use_dataset_cost=False
+        )
+        if len(seed_records) != initial_count:
+            parser.error(f"expected {initial_count} seed observations, found {len(seed_records)}")
+        arm = preset_arm(
+            args.arm,
+            feature_mode=args.feature_mode if args.arm != "std8d_cei" else "none",
+            kappa_method=args.kappa_method,
+            restarts=args.restarts,
+        )
+        status = run_geostudio_loop(
+            config=config,
+            advance=partial(
+                run_continuous_fem_step, arm=arm, seed=args.seed,
+                bo_replies_dir=args.bo_replies_dir, feat_replies_dir=args.feature_replies_dir, api=api,
+            ),
+            seed_records=seed_records,
+            output_root=(args.output_root or DEFAULT_OUTPUT_ROOT / "geostudio").resolve(),
+            budget_steps=budget_steps,
+            run_settings={
+                "seed": args.seed,
+                "restarts": arm.restarts,
+                "api": asdict(api) if api is not None else None,
+                "bo_replies_dir": str(args.bo_replies_dir.resolve()) if args.bo_replies_dir else None,
+                "feature_replies_dir": str(args.feature_replies_dir.resolve()) if args.feature_replies_dir else None,
+            },
+            simulate=args.simulate,
+            progress=lambda line: print(line, file=sys.stderr, flush=True),
+        )
+        print(json.dumps(status, indent=2, ensure_ascii=False))
+        return 0
+    if args.geostudio_config is not None or args.simulate:
+        parser.error("--geostudio-config and --simulate require --mode geostudio")
+    args.initial_count = gp.INITIAL_COUNT if args.initial_count is None else args.initial_count
+    args.budget_steps = 40 if args.budget_steps is None else args.budget_steps
+    args.output_root = args.output_root or DEFAULT_OUTPUT_ROOT
     all_records = load_ordered_observations(args.dataset_csv, args.history_csv)
     geom_eval = acq.GeometryEvaluator()
     ref_ns = acq.load_or_build_feasible_reference(geom_eval)

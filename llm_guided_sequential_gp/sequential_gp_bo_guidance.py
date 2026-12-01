@@ -318,6 +318,8 @@ def make_bo_context(
     train_namespace: Mapping[str, np.ndarray],
     trigger_reasons: Sequence[str] = (),
     constraint_limits: Mapping[str, float] = acq.DEFAULT_CONSTRAINT_LIMITS,
+    strict_constraints: frozenset[str] = frozenset(),
+    cost_weights: Mapping[str, float] = acq.DEFAULT_COST_WEIGHTS,
     surrogate_health: Mapping[str, Mapping[str, Any]] | None = None,
     recent_window: int = 8,
     near_miss_notes: Sequence[str] = (),
@@ -364,8 +366,9 @@ def make_bo_context(
         limit = float(constraint_limits[r])
         y_all = resp_arrays[r]
         y_rec = y_all[recent_slice]
-        overall_viol[r] = int(np.sum(y_all > limit))
-        rec_mask = y_rec > limit
+        violation_mask = y_all >= limit if r in strict_constraints else y_all > limit
+        overall_viol[r] = int(np.sum(violation_mask))
+        rec_mask = violation_mask[recent_slice]
         recent_viol[r] = int(np.sum(rec_mask))
         recent_excess_mm[r] = (
             round(float(np.mean((y_rec[rec_mask] - limit) * 1000.0)), 2)
@@ -423,6 +426,11 @@ def make_bo_context(
         "schema_version": BO_GUIDANCE_SCHEMA_VERSION,
         "sample_count": n,
         "trigger_reasons": list(trigger_reasons),
+        "constraint_limits": {
+            r: {"limit": float(constraint_limits[r]), "direction": "<" if r in strict_constraints else "<="}
+            for r in gp.RESPONSES
+        },
+        "cost_weights": dict(cost_weights),
         "trajectory_summary": {
             "sample_count": n,
             "feasible_count": int(len(feas_indices)),
@@ -567,9 +575,21 @@ def render_bo_request(
     template = template_bytes.decode("utf-8-sig")
     brief = format_bo_diagnostic_brief(context)
     unsafe_list = ", ".join(sorted(candidates.UNSAFE_STANDALONE_DENOMINATORS))
+    limits = context.get("constraint_limits") or {
+        r: {"limit": limit, "direction": "<="} for r, limit in acq.DEFAULT_CONSTRAINT_LIMITS.items()
+    }
+    constraint_text = "\n".join(
+        f"{i}. C{i} {r} {limits[r]['direction']} {limits[r]['limit']:g} m"
+        for i, r in enumerate(gp.RESPONSES, 1)
+    )
+    cost_expression = " + ".join(
+        f"{price:g}*{area}" for area, price in context.get("cost_weights", acq.DEFAULT_COST_WEIGHTS).items()
+    )
     prompt_text = (
         template
         .replace("{{BO_DIAGNOSTIC_BRIEF}}", brief)
+        .replace("{{BO_COST_EXPRESSION}}", cost_expression)
+        .replace("{{BO_CONSTRAINTS}}", constraint_text)
         .replace("{{UNSAFE_DENOMINATORS}}", unsafe_list)
     )
     prompt_bytes = prompt_text.encode("utf-8")
@@ -833,6 +853,7 @@ def _summarize_single_candidate(
     best_feasible_cost: float | None,
     guidance: acq.AcquisitionGuidance,
     constraint_limits: Mapping[str, float] = acq.DEFAULT_CONSTRAINT_LIMITS,
+    cost_weights: Mapping[str, float] = acq.DEFAULT_COST_WEIGHTS,
 ) -> dict[str, Any]:
     scored = acq.score_candidates(
         np.atleast_2d(u_row),
@@ -842,6 +863,7 @@ def _summarize_single_candidate(
         best_feasible_cost=best_feasible_cost,
         guidance=guidance,
         constraint_limits=constraint_limits,
+        cost_weights=cost_weights,
     )
     if len(scored.valid_indices) == 0:
         return {
@@ -871,6 +893,7 @@ def audit_candidate_selection(
     state: GuidanceState,
     no_harm_config: NoHarmConfig = NoHarmConfig(),
     constraint_limits: Mapping[str, float] = acq.DEFAULT_CONSTRAINT_LIMITS,
+    cost_weights: Mapping[str, float] = acq.DEFAULT_COST_WEIGHTS,
 ) -> tuple[np.ndarray, str, dict[str, Any]]:
     """Run pre-FEM No-Harm guardrail comparing guided pick vs. unguided M1+M3 baseline."""
     active_guide = state.guidance
@@ -879,6 +902,7 @@ def audit_candidate_selection(
             u_baseline, surrogates, geometry_eval=geometry_eval, scaling=scaling,
             best_feasible_cost=best_feasible_cost, guidance=neutral_guidance(),
             constraint_limits=constraint_limits,
+            cost_weights=cost_weights,
         )
         return np.asarray(u_baseline, dtype=float), "baseline_neutral", {
             "event": "candidate_audit",
@@ -891,11 +915,13 @@ def audit_candidate_selection(
         u_guided, surrogates, geometry_eval=geometry_eval, scaling=scaling,
         best_feasible_cost=best_feasible_cost, guidance=active_guide,
         constraint_limits=constraint_limits,
+        cost_weights=cost_weights,
     )
     b_summary = _summarize_single_candidate(
         u_baseline, surrogates, geometry_eval=geometry_eval, scaling=scaling,
         best_feasible_cost=best_feasible_cost, guidance=neutral_guidance(),
         constraint_limits=constraint_limits,
+        cost_weights=cost_weights,
     )
 
     if not g_summary["valid_geometry"]:
@@ -964,25 +990,34 @@ def select_with_no_harm_audit(
     cached_global_unit: np.ndarray | None = None,
     cached_global_namespace: Mapping[str, np.ndarray] | None = None,
     cached_global_cost: np.ndarray | None = None,
+    constraint_limits: Mapping[str, float] = acq.DEFAULT_CONSTRAINT_LIMITS,
+    cost_weights: Mapping[str, float] = acq.DEFAULT_COST_WEIGHTS,
+    excluded_points: frozenset[tuple[float, ...]] = frozenset(),
 ) -> tuple[np.ndarray, str, dict[str, Any]]:
     """Optimize baseline and guided acquisition functions and select safely under No-Harm audit."""
+    optimization_options = {
+        "geometry_eval": geometry_eval,
+        "scaling": scaling,
+        "best_feasible_cost": best_feasible_cost,
+        "tr_centers": tr_centers,
+        "tr_half_width": tr_half_width,
+        "n_global": n_global,
+        "n_trust_region": n_trust_region,
+        "top_k_polish": top_k_polish,
+        "polish_maxfev": polish_maxfev,
+        "seed": seed,
+        "cached_global_unit": cached_global_unit,
+        "cached_global_namespace": cached_global_namespace,
+        "cached_global_cost": cached_global_cost,
+        "constraint_limits": constraint_limits,
+        "cost_weights": cost_weights,
+        "excluded_points": excluded_points,
+    }
     u_base, score_base, meta_base = acq.optimize_acquisition(
         surrogates,
-        geometry_eval=geometry_eval,
-        scaling=scaling,
-        best_feasible_cost=best_feasible_cost,
         guidance=neutral_guidance(),
-        tr_centers=tr_centers,
-        tr_half_width=tr_half_width,
         semantic_seeds=None,
-        n_global=n_global,
-        n_trust_region=n_trust_region,
-        top_k_polish=top_k_polish,
-        polish_maxfev=polish_maxfev,
-        seed=seed,
-        cached_global_unit=cached_global_unit,
-        cached_global_namespace=cached_global_namespace,
-        cached_global_cost=cached_global_cost,
+        **optimization_options,
     )
 
     active = state.guidance
@@ -1005,6 +1040,8 @@ def select_with_no_harm_audit(
             best_feasible_cost=best_feasible_cost,
             state=state,
             no_harm_config=no_harm_config,
+            constraint_limits=constraint_limits,
+            cost_weights=cost_weights,
         )
         audit["baseline_opt_score"] = round(float(score_base), 4)
         audit["baseline_meta"] = meta_base
@@ -1012,21 +1049,9 @@ def select_with_no_harm_audit(
 
     u_guided, score_guided, meta_guided = acq.optimize_acquisition(
         surrogates,
-        geometry_eval=geometry_eval,
-        scaling=scaling,
-        best_feasible_cost=best_feasible_cost,
         guidance=active,
-        tr_centers=tr_centers,
-        tr_half_width=tr_half_width,
         semantic_seeds=state.semantic_seeds_array,
-        n_global=n_global,
-        n_trust_region=n_trust_region,
-        top_k_polish=top_k_polish,
-        polish_maxfev=polish_maxfev,
-        seed=seed,
-        cached_global_unit=cached_global_unit,
-        cached_global_namespace=cached_global_namespace,
-        cached_global_cost=cached_global_cost,
+        **optimization_options,
     )
     u_selected, source, audit = audit_candidate_selection(
         u_guided=u_guided,
@@ -1037,6 +1062,8 @@ def select_with_no_harm_audit(
         best_feasible_cost=best_feasible_cost,
         state=state,
         no_harm_config=no_harm_config,
+        constraint_limits=constraint_limits,
+        cost_weights=cost_weights,
     )
     audit["guided_opt_score"] = round(float(score_guided), 4)
     audit["baseline_opt_score"] = round(float(score_base), 4)
