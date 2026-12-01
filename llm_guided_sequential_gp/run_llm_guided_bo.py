@@ -205,6 +205,7 @@ def guidance_to_dict(guidance: acq.AcquisitionGuidance) -> dict[str, Any]:
         "corridor_floor": float(guidance.corridor_floor),
         "cost_band_ratio": float(guidance.cost_band_ratio),
         "cost_tail_sigma_ratio": float(guidance.cost_tail_sigma_ratio),
+        "pof_exponent": float(guidance.pof_exponent),
     }
 
 
@@ -216,8 +217,9 @@ def guidance_from_dict(data: Mapping[str, Any]) -> acq.AcquisitionGuidance:
         beta=float(data["beta"]),
         step_age=int(data["step_age"]),
         corridor_floor=float(data.get("corridor_floor", acq.DEFAULT_CORRIDOR_FLOOR)),
-        cost_band_ratio=float(data.get("cost_band_ratio", 1.15)),
+        cost_band_ratio=float(data.get("cost_band_ratio", acq.DEFAULT_COST_BAND_RATIO)),
         cost_tail_sigma_ratio=float(data.get("cost_tail_sigma_ratio", 0.05)),
+        pof_exponent=float(data.get("pof_exponent", acq.DEFAULT_POF_EXPONENT)),
     )
 
 

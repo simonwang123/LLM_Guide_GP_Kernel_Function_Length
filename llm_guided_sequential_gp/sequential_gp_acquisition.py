@@ -59,6 +59,8 @@ STD_EPS = 1e-12
 DEFAULT_CORRIDOR_FLOOR = 0.10
 DEFAULT_KAPPA_MAX = 2.5
 DEFAULT_BOUNDARY_WIDTH_FRAC = 0.15
+DEFAULT_COST_BAND_RATIO = 1.05
+DEFAULT_POF_EXPONENT = 2.0
 
 
 @dataclass(frozen=True)
@@ -93,8 +95,9 @@ class AcquisitionGuidance:
     beta: float = 1.0
     step_age: int = 0
     corridor_floor: float = DEFAULT_CORRIDOR_FLOOR
-    cost_band_ratio: float = 1.15
+    cost_band_ratio: float = DEFAULT_COST_BAND_RATIO
     cost_tail_sigma_ratio: float = 0.05
+    pof_exponent: float = DEFAULT_POF_EXPONENT
 
     def normalized_modes(self, *, has_challenger: bool) -> dict[str, float]:
         raw = {
@@ -458,11 +461,13 @@ def validate_corridor_rule(
         raise ValueError(f"unsupported corridor direction: {direction}")
 
     tree = ast.parse(expression, mode="eval")
-    candidates.inspect_formula(tree.body)
+    shape = candidates.inspect_formula(tree.body)
+    if not shape.sources:
+        raise ValueError("corridor rule must depend on at least one varying design variable or geometric primitive")
     n_train = len(next(iter(train_namespace.values())))
     candidates._check_denominators(tree, train_namespace, n_train)
 
-    evaluator = primitives.SafeFormulaEvaluator(tuple(train_namespace), min_std=0.0)
+    evaluator = primitives.SafeFormulaEvaluator(tuple(train_namespace), min_std=1e-8)
     train_res = evaluator.evaluate(name, expression, train_namespace, n_train)
     if not train_res.is_valid or train_res.values is None:
         raise ValueError(f"corridor rule invalid on training prefix: {train_res.error_message}")
@@ -473,13 +478,14 @@ def validate_corridor_rule(
     if not ref_res.is_valid or ref_res.values is None:
         raise ValueError(f"corridor rule invalid on feasible reference: {ref_res.error_message}")
 
-    candidates.check_feasible_domain_sanity(
-        {"name": name, "expression": expression, "physical_rationale": rationale},
-        train_res.values,
-        dict(ref_namespace),
-    )
-
     ref_vals = ref_res.values
+    ref_std = float(np.std(ref_vals))
+    if ref_std > 0.0:
+        skew = float(np.mean(((ref_vals - float(np.mean(ref_vals))) / ref_std) ** 3))
+        if abs(skew) > candidates.FEASIBLE_MAX_ABS_SKEW:
+            raise ValueError(
+                f"corridor rule skewness too high on feasible reference (skew={skew:.2f})"
+            )
     q25, q75 = (float(v) for v in np.quantile(ref_vals, [0.25, 0.75]))
     iqr = q75 - q25
     fallback_span = float(np.std(ref_vals)) or float(np.ptp(ref_vals))
@@ -735,7 +741,8 @@ def score_candidates(
 
     if best_feasible_cost is not None and math.isfinite(best_feasible_cost):
         cost_imp = np.maximum(best_feasible_cost - costs, 0.0)
-        exploit_base = cost_imp * joint_pof
+        pof_exp = max(0.0, float(guide.pof_exponent))
+        exploit_base = cost_imp * (joint_pof**pof_exp)
     else:
         # Before any feasible design is discovered, maximize joint feasibility probability
         # with a weak normalized cost tie-breaker.
@@ -807,7 +814,7 @@ class TrustRegionConfig:
     expand_factor: float = 2.0
     shrink_factor: float = 0.5
     max_feasible_centers: int = 1
-    max_near_feasible_centers: int = 2
+    max_near_feasible_centers: int = 1
     improve_tol: float = 1e-4
 
 
@@ -1069,14 +1076,37 @@ def optimize_acquisition(
                 local_cands,
                 surrogates,
                 **scoring_options,
-                fixed_scales=global_scores.normalization_scales,
             )
+
+            def _peak_or_zero(values: np.ndarray) -> float:
+                if len(values) == 0:
+                    return 0.0
+                peak = float(np.max(values))
+                return peak if math.isfinite(peak) and peak > STD_EPS else 0.0
+
+            # Normalize over the combined global+local pool so local TR exploit peaks never collapse s_exp.
+            fixed_scales = {
+                name: max(_peak_or_zero(g_raw), _peak_or_zero(l_raw)) or 1.0
+                for name, g_raw, l_raw in (
+                    ("exploit", global_scores.exploit_raw, local_scores.exploit_raw),
+                    ("boundary", global_scores.boundary_raw, local_scores.boundary_raw),
+                    ("model", global_scores.model_raw, local_scores.model_raw),
+                )
+            }
+            has_any_challenger = any(sp.challenger_fitted is not None for sp in surrogates.values())
+            modes = guide.normalized_modes(has_challenger=has_any_challenger)
+
+            def _recombine(sc: AcquisitionScores) -> np.ndarray:
+                if len(sc.valid_indices) == 0:
+                    return np.empty(0, dtype=float)
+                return (
+                    modes["exploit"] * (sc.exploit_raw / fixed_scales["exploit"])
+                    + modes["boundary"] * (sc.boundary_raw / fixed_scales["boundary"])
+                    + modes["model"] * (sc.model_raw / fixed_scales["model"])
+                )
+
             pool_x = np.vstack([global_unit[global_scores.valid_indices], local_cands[local_scores.valid_indices]])
-            pool_s = np.concatenate([
-                global_scores.combined_score[global_scores.valid_indices],
-                local_scores.combined_score[local_scores.valid_indices],
-            ])
-            fixed_scales = global_scores.normalization_scales
+            pool_s = np.concatenate([_recombine(global_scores), _recombine(local_scores)])
         else:
             pool_x = global_unit[global_scores.valid_indices]
             pool_s = global_scores.combined_score[global_scores.valid_indices]
