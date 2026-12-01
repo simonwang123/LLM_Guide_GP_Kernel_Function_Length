@@ -157,7 +157,21 @@ def _evaluate_stage_b_gate(
     warn_limit = max(baseline_warnings + MIN_WARNING_ALLOWANCE, int(baseline_warnings * MAX_WARNING_RATIO))
     warn_ok = candidate_warnings <= warn_limit
 
-    common_checks = cluster_nlpd_ok and preq_nlpd_ok and warn_ok
+    def check(value, threshold, passed, operator=">="):
+        return {"value": value, "threshold": threshold, "operator": operator, "passed": bool(passed)}
+
+    checks = {
+        "cluster_gain": check(cluster_gain, 0.0, cluster_gain is not None and cluster_gain >= 0.0),
+        "cluster_nlpd_increase": check(score["cluster"]["nlpd"] - baseline["cluster"]["nlpd"],
+                                       MAX_NLPD_INCREASE, cluster_nlpd_ok, "<="),
+        "optimizer_failures": check(candidate_warnings, warn_limit, warn_ok, "<="),
+    }
+    if has_preq:
+        checks.update(
+            prequential_gain=check(preq_gain, 0.0, preq_gain is not None and preq_gain >= 0.0),
+            prequential_nlpd_increase=check(score["prequential"]["nlpd"] - baseline["prequential"]["nlpd"],
+                                            MAX_NLPD_INCREASE, preq_nlpd_ok, "<="),
+        )
 
     is_clear_all = False
     if action_type == "prune":
@@ -166,22 +180,18 @@ def _evaluate_stage_b_gate(
         high_share_incumbent = base_phys_share >= HIGH_PHYSICAL_SHARE_GUARD
         if is_clear_all:
             req_gain = MIN_GAIN_CLEAR_HIGH_SHARE if high_share_incumbent else MIN_GAIN_CLEAR
-            map_ok = delta_map >= (0.0 if high_share_incumbent else -MAX_PRUNE_MAP_DROP)
+            min_dmap = 0.0 if high_share_incumbent else -MAX_PRUNE_MAP_DROP
         else:
             req_gain = MIN_GAIN_PRUNE
-            map_ok = delta_map >= -MAX_PRUNE_MAP_DROP
-        explore_ok = True if explore_gain is None else explore_gain >= 0.0
-        axes_ok = (cluster_gain is not None and cluster_gain >= 0.0
-                   and preq_gain is not None and preq_gain >= 0.0)
+            min_dmap = -MAX_PRUNE_MAP_DROP
+        min_explore_gain = 0.0
         ard_active = True
         phys_lengths = (score.get("length_scales") or {}).get("physical")
-        eligible = common_checks and map_ok and explore_ok and axes_ok
     else:
         req_gain = MIN_GAIN_ADD if action_type == "add" else MIN_GAIN_REPLACE
         if min_gain_override is not None:
             req_gain = max(req_gain, min_gain_override)
         min_dmap = MIN_DELTA_MAP_ADD if action_type == "add" else MIN_DELTA_MAP_REPLACE
-        map_ok = delta_map >= min_dmap
         phys_share = float(score.get("physical_signal_share_mean", 0.0))
         phys_lengths = (score.get("length_scales") or {}).get("physical")
         if phys_lengths is None:
@@ -203,28 +213,27 @@ def _evaluate_stage_b_gate(
             0.5 * std_cluster_gain + 0.5 * std_preq_gain
             if (std_cluster_gain is not None and std_preq_gain is not None) else None
         )
-        beats_standard = (
-            std_comp_gain is not None
-            and std_comp_gain >= MIN_GAIN_VS_STANDARD
-            and score["map_score"] >= standard_8d["map_score"] + MIN_DELTA_MAP_ADD
+        checks.update(
+            physical_signal_share=check(phys_share, additive.MIN_PHYSICAL_SIGNAL_SHARE,
+                                        phys_share >= additive.MIN_PHYSICAL_SIGNAL_SHARE),
+            physical_length_scales={
+                **check(phys_lengths, additive.MAX_ACTIVE_PHYSICAL_LENGTH_SCALE, ard_active, "all <="),
+                "expected_count": expected_physical_count,
+            },
+            composite_gain_vs_8d=check(std_comp_gain, MIN_GAIN_VS_STANDARD,
+                                       std_comp_gain is not None and std_comp_gain >= MIN_GAIN_VS_STANDARD),
+            delta_map_vs_8d=check(float(score["map_score"] - standard_8d["map_score"]), MIN_DELTA_MAP_ADD,
+                                  score["map_score"] >= standard_8d["map_score"] + MIN_DELTA_MAP_ADD),
         )
-        explore_ok = True if explore_gain is None else explore_gain >= -MAX_EXPLORE_REGRESSION
-        axes_ok = (
-            cluster_gain is not None and cluster_gain >= 0.0
-            and preq_gain is not None and preq_gain >= 0.0
-            and (ana_gain is None or ana_gain >= -MAX_ANA_REGRESSION)
-        )
-        eligible = (
-            common_checks
-            and map_ok
-            and phys_share >= additive.MIN_PHYSICAL_SIGNAL_SHARE
-            and ard_active
-            and beats_standard
-            and explore_ok
-            and axes_ok
-        )
+        if ana_gain is not None:
+            checks["ana_loo_gain"] = check(ana_gain, -MAX_ANA_REGRESSION, ana_gain >= -MAX_ANA_REGRESSION)
+        min_explore_gain = -MAX_EXPLORE_REGRESSION
 
-    passed = eligible and composite_gain is not None and composite_gain >= req_gain
+    if explore_gain is not None:
+        checks["explore_gain"] = check(explore_gain, min_explore_gain, explore_gain >= min_explore_gain)
+    checks["delta_map"] = check(delta_map, min_dmap, delta_map >= min_dmap)
+    checks["composite_gain"] = check(composite_gain, req_gain, composite_gain is not None and composite_gain >= req_gain)
+    passed = all(item["passed"] for item in checks.values())
     diagnostics = {
         "action_type": action_type,
         "clear_all": is_clear_all,
@@ -236,7 +245,7 @@ def _evaluate_stage_b_gate(
         "explore_gain": explore_gain,
         "delta_map": delta_map,
         "delta_lml": delta_lml,
-        "map_ok": map_ok,
+        "map_ok": checks["delta_map"]["passed"],
         "cluster_nlpd_ok": cluster_nlpd_ok,
         "preq_nlpd_ok": preq_nlpd_ok,
         "warn_ok": warn_ok,
@@ -248,6 +257,7 @@ def _evaluate_stage_b_gate(
         "physical_length_scales": phys_lengths,
         "ard_active": ard_active,
         "standard_8d_composite_nrmse": _composite_nrmse(standard_8d),
+        "checks": checks,
         "gate_passed": passed,
     }
     return passed, diagnostics

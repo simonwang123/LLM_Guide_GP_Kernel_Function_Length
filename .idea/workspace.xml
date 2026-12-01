@@ -10,8 +10,11 @@
     <option name="selectedModelId" value="auto" />
   </component>
   <component name="ChangeListManager">
-    <list default="true" id="03cc5731-443d-4c81-9cf3-31d9856830d6" name="更改" comment="让大模型完整的生成衍生物理特征，参与GP训练">
+    <list default="true" id="03cc5731-443d-4c81-9cf3-31d9856830d6" name="更改" comment="由gemini进行大模型提示词的优化以及动态引导">
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/prompts/gp_feature_evolution.md" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/prompts/gp_feature_evolution.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_feature_evolution.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_feature_evolution.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_feature_evolution_policy.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_feature_evolution_policy.py" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -24,7 +27,7 @@
     </persistenceIdMap>
   </component>
   <component name="EmbeddingIndexingInfo">
-    <option name="cachedIndexableFilesCount" value="17" />
+    <option name="cachedIndexableFilesCount" value="236" />
   </component>
   <component name="FileTemplateManagerImpl">
     <option name="RECENT_TEMPLATES">
@@ -36,41 +39,41 @@
   <component name="Git.Settings">
     <option name="RECENT_GIT_ROOT_PATH" value="$PROJECT_DIR$" />
   </component>
-  <component name="GitHubPullRequestSearchHistory"><![CDATA[{
-  "lastFilter": {
-    "state": "OPEN",
-    "assignee": "simonwang123"
+  <component name="GitHubPullRequestSearchHistory">{
+  &quot;lastFilter&quot;: {
+    &quot;state&quot;: &quot;OPEN&quot;,
+    &quot;assignee&quot;: &quot;simonwang123&quot;
   }
-}]]></component>
-  <component name="GithubPullRequestsUISettings"><![CDATA[{
-  "selectedUrlAndAccountId": {
-    "url": "https://github.com/simonwang123/LLM_Guide_GP_Kernel_Function_Length.git",
-    "accountId": "d98b8932-543a-4591-ae87-544488467b30"
+}</component>
+  <component name="GithubPullRequestsUISettings">{
+  &quot;selectedUrlAndAccountId&quot;: {
+    &quot;url&quot;: &quot;https://github.com/simonwang123/LLM_Guide_GP_Kernel_Function_Length.git&quot;,
+    &quot;accountId&quot;: &quot;d98b8932-543a-4591-ae87-544488467b30&quot;
   }
-}]]></component>
+}</component>
   <component name="McpProjectServerCommands">
     <commands />
     <urls />
   </component>
   <component name="NextEditCompletionFeaturesState">
     <decayedCancelled>
-      <entry key="MS100" value="1.7571970494132498" />
-      <entry key="MS500" value="4.20451787032963" />
-      <entry key="S2" value="6.957952498130342" />
-      <entry key="S5" value="9.211657587623687" />
-      <entry key="S10" value="13.29285832149542" />
-      <entry key="S30" value="24.480672381653797" />
-      <entry key="S60" value="30.767452393446156" />
-      <entry key="M2" value="34.933465230648636" />
-      <entry key="M5" value="37.87403985141047" />
-      <entry key="M10" value="39.19808567212574" />
-      <entry key="M15" value="39.965607590435894" />
-      <entry key="M30" value="41.305987312577166" />
-      <entry key="H1" value="42.44665580629273" />
-      <entry key="H2" value="43.33555506492566" />
-      <entry key="H4" value="44.006409056898086" />
-      <entry key="D1" value="52.83378058239526" />
-      <entry key="W1" value="72.63814325327381" />
+      <entry key="MS100" value="1.0" />
+      <entry key="MS500" value="1.0" />
+      <entry key="S2" value="1.0" />
+      <entry key="S5" value="1.0000000133857256" />
+      <entry key="S10" value="1.0002295533392387" />
+      <entry key="S30" value="1.1540023178311882" />
+      <entry key="S60" value="1.78467644580105" />
+      <entry key="M2" value="2.771533638776291" />
+      <entry key="M5" value="3.887816020948421" />
+      <entry key="M10" value="4.39870691970289" />
+      <entry key="M15" value="4.588356441720855" />
+      <entry key="M30" value="4.788590518690363" />
+      <entry key="H1" value="4.892866027345747" />
+      <entry key="H2" value="4.97241510651868" />
+      <entry key="H4" value="6.797494579406986" />
+      <entry key="D1" value="76.2506681048981" />
+      <entry key="W1" value="180.29870225729422" />
     </decayedCancelled>
     <decayedSelected>
       <entry key="MS100" value="0.0" />
@@ -92,56 +95,72 @@
       <entry key="W1" value="0.0" />
     </decayedSelected>
     <decayedShown>
-      <entry key="MS100" value="1.7218059662050116" />
-      <entry key="MS500" value="4.18524324753089" />
-      <entry key="S2" value="6.9490134569903725" />
-      <entry key="S5" value="9.206608189609675" />
-      <entry key="S10" value="13.288719297753424" />
-      <entry key="S30" value="24.47698618253664" />
-      <entry key="S60" value="30.764805258070872" />
-      <entry key="M2" value="34.93185525354445" />
-      <entry key="M5" value="37.87331213335471" />
-      <entry key="M10" value="39.19770437871855" />
-      <entry key="M15" value="39.96534776071264" />
-      <entry key="M30" value="41.305853064987616" />
-      <entry key="H1" value="42.44658687844316" />
-      <entry key="H2" value="43.33551975720519" />
-      <entry key="H4" value="44.00639101308079" />
-      <entry key="D1" value="52.833777019632244" />
-      <entry key="W1" value="72.63814257855327" />
+      <entry key="MS100" value="0.9460576467255959" />
+      <entry key="MS500" value="0.9889709163809315" />
+      <entry key="S2" value="0.9972312513520695" />
+      <entry key="S5" value="0.9988915926213673" />
+      <entry key="S10" value="0.9996749457192026" />
+      <entry key="S30" value="1.1537625665657272" />
+      <entry key="S60" value="1.784443807235942" />
+      <entry key="M2" value="2.771328981608546" />
+      <entry key="M5" value="3.8876941585852625" />
+      <entry key="M10" value="4.398636831747193" />
+      <entry key="M15" value="4.588307450043341" />
+      <entry key="M30" value="4.7885648263407745" />
+      <entry key="H1" value="4.892852869588234" />
+      <entry key="H2" value="4.972408378461839" />
+      <entry key="H4" value="6.797488925227549" />
+      <entry key="D1" value="76.25065429915205" />
+      <entry key="W1" value="180.29869831448758" />
     </decayedShown>
   </component>
-  <component name="ProjectColorInfo"><![CDATA[{
-  "associatedIndex": 1,
-  "fromUser": false
-}]]></component>
+  <component name="ProjectColorInfo">{
+  &quot;associatedIndex&quot;: 1,
+  &quot;fromUser&quot;: false
+}</component>
   <component name="ProjectId" id="3MMTaX8495hOiMoSa6YyIpjc572" />
+  <component name="ProjectSessionTemplates">
+    <option name="panelTemplate">
+      <template>
+        <option name="modeId" value="Agent" />
+        <option name="model">
+          <model>
+            <option name="modelType" value="builtin_id" />
+            <option name="modelValue" value="auto" />
+          </model>
+        </option>
+        <option name="targetType" value="BACKGROUND" />
+        <option name="worktreeMode" value="WORKSPACE" />
+      </template>
+    </option>
+  </component>
   <component name="ProjectViewState">
     <option name="hideEmptyMiddlePackages" value="true" />
     <option name="showLibraryContents" value="true" />
   </component>
-  <component name="PropertiesComponent"><![CDATA[{
-  "keyToString": {
-    "ModuleVcsDetector.initialDetectionPerformed": "true",
-    "RunOnceActivity.MCP Project settings loaded": "true",
-    "RunOnceActivity.ShowReadmeOnStart": "true",
-    "RunOnceActivity.TerminalTabsStorage.copyFrom.TerminalArrangementManager.252": "true",
-    "RunOnceActivity.typescript.service.memoryLimit.init": "true",
-    "codeWithMe.voiceChat.enabledByDefault": "false",
-    "com.intellij.ml.llm.matterhorn.ej.ui.settings.DefaultModelSelectionForGA.v1": "true",
-    "copilot.chat.legacySessionMetadata.migrated": "true",
-    "git-widget-placeholder": "master",
-    "ignore.virus.scanning.warn.message": "true",
-    "junie.onboarding.icon.badge.shown": "true",
-    "node.js.detected.package.eslint": "true",
-    "node.js.detected.package.tslint": "true",
-    "node.js.selected.package.eslint": "(autodetect)",
-    "node.js.selected.package.tslint": "(autodetect)",
-    "nodejs_package_manager_path": "npm",
-    "to.speed.mode.migration.done": "true",
-    "vue.rearranger.settings.migration": "true"
+  <component name="PropertiesComponent">{
+  &quot;keyToString&quot;: {
+    &quot;ModuleVcsDetector.initialDetectionPerformed&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.MCP Project settings loaded&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.ShowReadmeOnStart&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.TerminalTabsStorage.copyFrom.TerminalArrangementManager.252&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.git.unshallow&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.typescript.service.memoryLimit.init&quot;: &quot;true&quot;,
+    &quot;codeWithMe.voiceChat.enabledByDefault&quot;: &quot;false&quot;,
+    &quot;com.intellij.ml.llm.matterhorn.ej.ui.settings.DefaultModelSelectionForGA.v1&quot;: &quot;true&quot;,
+    &quot;copilot.chat.legacySessionMetadata.migrated&quot;: &quot;true&quot;,
+    &quot;git-widget-placeholder&quot;: &quot;master&quot;,
+    &quot;ignore.virus.scanning.warn.message&quot;: &quot;true&quot;,
+    &quot;junie.onboarding.icon.badge.shown&quot;: &quot;true&quot;,
+    &quot;node.js.detected.package.eslint&quot;: &quot;true&quot;,
+    &quot;node.js.detected.package.tslint&quot;: &quot;true&quot;,
+    &quot;node.js.selected.package.eslint&quot;: &quot;(autodetect)&quot;,
+    &quot;node.js.selected.package.tslint&quot;: &quot;(autodetect)&quot;,
+    &quot;nodejs_package_manager_path&quot;: &quot;npm&quot;,
+    &quot;to.speed.mode.migration.done&quot;: &quot;true&quot;,
+    &quot;vue.rearranger.settings.migration&quot;: &quot;true&quot;
   }
-}]]></component>
+}</component>
   <component name="SharedIndexes">
     <attachedChunks>
       <set>
@@ -156,7 +175,9 @@
       <option name="number" value="Default" />
       <option name="presentableId" value="Default" />
       <updated>1795159502193</updated>
-      <workItem from="1795159503504" duration="16889000" />
+      <workItem from="1795159503504" duration="37039000" />
+      <workItem from="1795609003697" duration="1093000" />
+      <workItem from="1795610230197" duration="24218000" />
     </task>
     <task id="LOCAL-00001" summary="LLM引导高斯过程建模，具体是通过改变核函数长度尺度先验来引导GP代理模型构建">
       <option name="closed" value="true" />
@@ -230,7 +251,23 @@
       <option name="project" value="LOCAL" />
       <updated>1795432892001</updated>
     </task>
-    <option name="localTasksCounter" value="10" />
+    <task id="LOCAL-00010" summary="运行一次完整的流程后的结果">
+      <option name="closed" value="true" />
+      <created>1795441843249</created>
+      <option name="number" value="00010" />
+      <option name="presentableId" value="LOCAL-00010" />
+      <option name="project" value="LOCAL" />
+      <updated>1795441843249</updated>
+    </task>
+    <task id="LOCAL-00011" summary="由gemini进行大模型提示词的优化以及动态引导">
+      <option name="closed" value="true" />
+      <created>1795785411906</created>
+      <option name="number" value="00011" />
+      <option name="presentableId" value="LOCAL-00011" />
+      <option name="project" value="LOCAL" />
+      <updated>1795785411906</updated>
+    </task>
+    <option name="localTasksCounter" value="12" />
     <servers />
   </component>
   <component name="TypeScriptGeneratedFilesManager">
@@ -267,6 +304,8 @@
     <MESSAGE value="增加一个基础数据集" />
     <MESSAGE value="让大模型自己构造物理衍生特征，这是第一步，搭建“确定性几何原语库”" />
     <MESSAGE value="让大模型完整的生成衍生物理特征，参与GP训练" />
-    <option name="LAST_COMMIT_MESSAGE" value="让大模型完整的生成衍生物理特征，参与GP训练" />
+    <MESSAGE value="运行一次完整的流程后的结果" />
+    <MESSAGE value="由gemini进行大模型提示词的优化以及动态引导" />
+    <option name="LAST_COMMIT_MESSAGE" value="由gemini进行大模型提示词的优化以及动态引导" />
   </component>
 </project>

@@ -15,6 +15,7 @@ from scipy.stats import rankdata
 
 if __package__:
     from . import sequential_gp_additive as additive
+    from . import sequential_gp_feature_archive as archive
     from . import sequential_gp_feature_candidates as candidates
     from . import sequential_gp_feature_selection as features
     from . import sequential_gp_llm as llm
@@ -23,6 +24,7 @@ if __package__:
     from . import sequential_gp_prompt as prompt_io
 else:
     import sequential_gp_additive as additive
+    import sequential_gp_feature_archive as archive
     import sequential_gp_feature_candidates as candidates
     import sequential_gp_feature_selection as features
     import sequential_gp_llm as llm
@@ -35,7 +37,7 @@ PROMPT_TEMPLATE = Path(__file__).resolve().parent / "prompts" / "gp_feature_evol
 CONTEXT_TOKEN = "{{CONTEXT_JSON}}"
 BRIEF_TOKEN = "{{DIAGNOSTIC_BRIEF}}"
 DENOMINATOR_TOKEN = "{{UNSAFE_DENOMINATORS}}"
-REQUEST_SCHEMA_VERSION = 4
+REQUEST_SCHEMA_VERSION = 5
 TOP_COUNT = 3
 PROPOSAL_COUNT = 2
 FEATURE_CAP = features.FEATURE_CAP
@@ -309,7 +311,7 @@ def _tail_primitive_shifts(namespace: dict, residual: np.ndarray) -> tuple[list[
     return shifts[:4], {"underestimated_tail": int(k_pos), "overestimated_tail": int(k_neg)}
 
 
-def response_context(rows, x, y, namespace, formulas, baseline, *, tried_history=None):
+def response_context(rows, x, y, namespace, formulas, baseline, *, history_feedback=None):
     residual = np.asarray(baseline["residual_m"], dtype=float)
     order = np.argsort(-np.abs(residual), kind="stable")
     hard = order[:TOP_COUNT]
@@ -363,7 +365,7 @@ def response_context(rows, x, y, namespace, formulas, baseline, *, tried_history
 
     return {
         "current_formulas": [{"name": f["name"], "expression": f["expression"]} for f in formulas],
-        "tried_formulas": list(tried_history or ()),
+        "history_feedback": list(history_feedback or ()),
         "cluster_rmse_mm": round(float(baseline["rmse_m"]) * 1000.0, 2),
         "cluster_mae_mm": round(float(baseline["mae_m"]) * 1000.0, 2),
         "cluster_nrmse": round(float(baseline["nrmse"]), 3),
@@ -384,9 +386,9 @@ def response_context(rows, x, y, namespace, formulas, baseline, *, tried_history
     }
 
 
-def make_context(rows, x, y, namespace, active, baselines, *, target_responses=None, tried_history=None):
+def make_context(rows, x, y, namespace, active, baselines, *, target_responses=None, history_feedback=None):
     targets = list(gp.RESPONSES if target_responses is None else target_responses)
-    history = tried_history or {}
+    history = history_feedback or {}
     return {
         "sample_count": len(rows), "response_unit": "mm",
         "residual_definition": "observed minus out-of-cluster Ward spatial CV prediction",
@@ -400,7 +402,7 @@ def make_context(rows, x, y, namespace, active, baselines, *, target_responses=N
         "responses": {
             response: response_context(
                 rows, x, y[:, j], namespace, active[response], baselines[response],
-                tried_history=history.get(response),
+                history_feedback=history.get(response),
             )
             for j, response in enumerate(gp.RESPONSES)
         },
@@ -441,6 +443,60 @@ def _format_trigger_note(context: dict, resp: str) -> str:
     if not reasons:
         return f"触发来源：`{mode}` 例行检查{win_str}"
     return f"触发来源：`{mode}`（{'；'.join(reasons)}）{win_str}"
+
+
+def format_history_feedback(history: list[dict]) -> list[str]:
+    if not history:
+        return []
+    lines = ["**历史公式反馈（前缀评分和已揭晓盲测分别记录）**"]
+    labels = {"adopted": "曾采纳", "near_miss": "有误差改善的未采纳候选", "contrast": "对照试验"}
+    check_labels = {
+        "composite_gain": "综合 NRMSE 改善", "cluster_gain": "空间 NRMSE 改善",
+        "prequential_gain": "前向 NRMSE 改善", "ana_loo_gain": "解析留一 NRMSE 改善",
+        "explore_gain": "探索点 NRMSE 改善", "composite_gain_vs_8d": "相对 8D 的综合 NRMSE 改善",
+        "delta_map": "MAP 增益", "delta_map_vs_8d": "相对 8D 的 MAP 增益",
+        "cluster_nlpd_increase": "空间 NLPD 增幅", "prequential_nlpd_increase": "前向 NLPD 增幅",
+        "ana_nlpd_gain": "解析留一 NLPD 改善", "physical_signal_share": "物理核占比",
+        "physical_length_scales": "物理长度尺度", "prior_penalty_increase": "先验惩罚增幅",
+        "optimizer_failures": "优化器失败次数",
+    }
+    for example in history:
+        state = "（现役）" if example["active"] else "（曾移出模型）" if example["previously_removed"] else ""
+        lines.append(f"- `{example['formula_id'][:10]}` `{example['expression']}` · {labels[example['kind']]}{state}")
+        for trial in example["trials"]:
+            before = ", ".join(f"`{expr}`" for expr in trial["before"]) or "8D 空特征组"
+            action = {"add": "新增", "replace": "替换"}[trial["action"]]
+            status = "采纳" if trial["adopted"] else "通过但未采纳" if trial["gate_passed"] else "未采纳"
+            gains = []
+            for key, label, spec in (("composite_gain", "综合 NRMSE 改善", "+.1%"),
+                                     ("ana_loo_gain", "解析留一 NRMSE 改善", "+.1%"),
+                                     ("delta_map", "ΔMAP", "+.3f")):
+                if trial[key] is not None:
+                    gains.append(f"{label} {trial[key]:{spec}}")
+            summary = f"，{'、'.join(gains)}" if gains else ""
+            lines.append(f"  - t={trial['t']}，以 {before} 为对照，{action}{status}{summary}。")
+            failed = []
+            for name, check in trial["failed_checks"].items():
+                percent = name.endswith("_gain") and name != "ana_nlpd_gain" or name in {"physical_signal_share", "composite_gain_vs_8d"}
+                spec = ".2%" if percent else ".4g"
+                value = check["value"]
+                observed = ("缺失" if value is None else ", ".join(f"{v:.4g}" for v in value)
+                            if isinstance(value, list) else f"{value:{spec}}")
+                expected = f"{check['operator']} {check['threshold']:{spec}}"
+                if check.get("expected_count") is not None:
+                    expected += f"、共 {check['expected_count']} 维"
+                failed.append(f"{check_labels[name]} {observed}，要求 {expected}")
+            if failed:
+                lines.append(f"    未过门槛：{'；'.join(failed)}。")
+        online = example["online"]
+        if online is not None:
+            gain = online["rmse_gain_vs_8d"]
+            rmse = "不可比较" if gain is None else f"{gain:+.1%}"
+            lines.append(f"  - 对应特征组合的盲测 {online['count']} 点（#{online['first_sample']}–#{online['last_sample']}），"
+                         f"相对同点 8D 的 RMSE 改善 {rmse}，NLPD 变化 {online['nlpd_increase_vs_8d']:+.3f}。")
+        else:
+            lines.append("  - 暂无该试验组合的配对盲测反馈。")
+    return lines
 
 
 def format_diagnostic_brief(context: dict) -> str:
@@ -539,11 +595,7 @@ def format_diagnostic_brief(context: dict) -> str:
                 ard_parts.append(f"已放宽维度：`{', '.join(ard['relaxed'])}`")
             lines.append(f"- **8D 残差核 ARD 敏感度概况**：{'；'.join(ard_parts)}")
 
-        tried = rdata.get("tried_formulas", [])
-        if tried:
-            lines.append("- **历史已试错/淘汰公式（严禁重提等价表达式）**：")
-            for item in tried:
-                lines.append(f"  - `{item['name']} = {item['expression']}` → {item['outcome']}")
+        lines.extend(format_history_feedback(rdata.get("history_feedback", [])))
 
         if signals:
             lines.extend([
@@ -663,6 +715,7 @@ def validate_reply(raw: bytes, x, namespace, active, *, scaling, target_response
             continue
         ref_namespace = scaling.namespace
         names = {item["name"] for item in active[response]}
+        formula_ids = {archive.formula_id(item["expression"]) for item in active[response]}
         for position, proposed in enumerate(rows, 1):
             check = {
                 "position": position,
@@ -676,11 +729,15 @@ def validate_reply(raw: bytes, x, namespace, active, *, scaling, target_response
                     raise ValueError("candidate is near constant on the revealed prefix")
                 if feature["name"] in names:
                     raise ValueError("candidate name duplicates an existing or proposed feature")
+                key = archive.formula_id(feature["expression"])
+                if key in formula_ids:
+                    raise ValueError("candidate expression duplicates an active or proposed formula after alias normalization")
                 formula = {field: feature[field] for field in features.FORMULA_FIELDS}
                 column = scaling.transform(formula, column)
                 if column.std() <= features.std_floor(column):
                     raise ValueError("scaled candidate is near constant on the revealed prefix")
                 names.add(feature["name"])
+                formula_ids.add(key)
                 options[response].append((formula, column))
                 check.update(status="valid", formula=formula, unit=feature["unit"],
                              reference_bounds=scaling.bounds(formula))
