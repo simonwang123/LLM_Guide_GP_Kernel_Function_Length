@@ -1451,7 +1451,7 @@ def _build_api_settings(args: argparse.Namespace) -> evolution.ApiSettings | Non
     llm.endpoint(url, style)
     return evolution.ApiSettings(
         provider=args.provider,
-        url=url,
+        url=llm.endpoint(url, style),
         model=args.model,
         style=style,
         key_env=key_env,

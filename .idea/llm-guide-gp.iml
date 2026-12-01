@@ -4,6 +4,7 @@
     <content url="file://$MODULE_DIR$">
       <excludeFolder url="file://$MODULE_DIR$/.venv" />
       <excludeFolder url="file://$MODULE_DIR$/llm_guided_sequential_gp/outputs" />
+      <excludeFolder url="file://$MODULE_DIR$/runs" />
     </content>
     <orderEntry type="jdk" jdkName="uv (LLM_Guide_GP)" jdkType="Python SDK" />
     <orderEntry type="sourceFolder" forTests="false" />
