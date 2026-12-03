@@ -10,10 +10,8 @@
     <option name="selectedModelId" value="auto" />
   </component>
   <component name="ChangeListManager">
-    <list default="true" id="03cc5731-443d-4c81-9cf3-31d9856830d6" name="更改" comment="修改大模型介入代理模型构建的里程碑">
+    <list default="true" id="03cc5731-443d-4c81-9cf3-31d9856830d6" name="更改" comment="针对采集阶段对LLM提出的走廊进行修改，确保LLM在采集阶段提出的建议被调用">
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/run_llm_guided_bo.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/run_llm_guided_bo.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_acquisition.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_acquisition.py" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -57,22 +55,22 @@
   <component name="NextEditCompletionFeaturesState">
     <decayedCancelled>
       <entry key="MS100" value="1.0" />
-      <entry key="MS500" value="1.0000018867975693" />
-      <entry key="S2" value="1.060047344793612" />
-      <entry key="S5" value="1.6031647890296297" />
-      <entry key="S10" value="2.336589449628566" />
-      <entry key="S30" value="3.2881305189782792" />
-      <entry key="S60" value="3.619567787719538" />
-      <entry key="M2" value="3.810452490835676" />
-      <entry key="M5" value="4.246911037396545" />
-      <entry key="M10" value="5.2822631574838725" />
-      <entry key="M15" value="6.2644651170747485" />
-      <entry key="M30" value="8.297396765709447" />
-      <entry key="H1" value="10.136850289960114" />
-      <entry key="H2" value="11.406805468708708" />
-      <entry key="H4" value="12.157764514643011" />
-      <entry key="D1" value="19.205227297497263" />
-      <entry key="W1" value="139.39608196517779" />
+      <entry key="MS500" value="1.0" />
+      <entry key="S2" value="1.0000000210369384" />
+      <entry key="S5" value="1.0008497984908646" />
+      <entry key="S10" value="1.0309312901995964" />
+      <entry key="S30" value="2.021818092652782" />
+      <entry key="S60" value="4.802554307399124" />
+      <entry key="M2" value="8.707762289723828" />
+      <entry key="M5" value="12.916571508514602" />
+      <entry key="M10" value="14.802695653497246" />
+      <entry key="M15" value="15.498123268474712" />
+      <entry key="M30" value="16.229909006258524" />
+      <entry key="H1" value="16.610040558420643" />
+      <entry key="H2" value="16.80380665823663" />
+      <entry key="H4" value="16.925106389835445" />
+      <entry key="D1" value="25.421160844335265" />
+      <entry key="W1" value="141.1023580160464" />
     </decayedCancelled>
     <decayedSelected>
       <entry key="MS100" value="0.0" />
@@ -94,23 +92,23 @@
       <entry key="W1" value="0.0" />
     </decayedSelected>
     <decayedShown>
-      <entry key="MS100" value="0.9659363289248456" />
-      <entry key="MS500" value="0.9930942771901312" />
-      <entry key="S2" value="1.056143454014331" />
-      <entry key="S5" value="1.5911631900536134" />
-      <entry key="S10" value="2.3227624778524234" />
-      <entry key="S30" value="3.279972904817952" />
-      <entry key="S60" value="3.6148576610633993" />
-      <entry key="M2" value="3.8079210886211885" />
-      <entry key="M5" value="4.245848413650558" />
-      <entry key="M10" value="5.281710967513138" />
-      <entry key="M15" value="6.2640825918662255" />
-      <entry key="M30" value="8.297187940097901" />
-      <entry key="H1" value="10.136737009300273" />
-      <entry key="H2" value="11.406745611237584" />
-      <entry key="H4" value="12.1577336125626" />
-      <entry key="D1" value="19.205220844815187" />
-      <entry key="W1" value="139.39607843918796" />
+      <entry key="MS100" value="0.9395227492140118" />
+      <entry key="MS500" value="0.9876008614453725" />
+      <entry key="S2" value="0.9968857161208804" />
+      <entry key="S5" value="0.9995672875355901" />
+      <entry key="S10" value="1.0296877595004743" />
+      <entry key="S30" value="2.018493868924699" />
+      <entry key="S60" value="4.797137753332134" />
+      <entry key="M2" value="8.70181103714089" />
+      <entry key="M5" value="12.912550013920654" />
+      <entry key="M10" value="14.80028415285152" />
+      <entry key="M15" value="15.496414033568746" />
+      <entry key="M30" value="16.229000102842654" />
+      <entry key="H1" value="16.609571840040807" />
+      <entry key="H2" value="16.803568641847907" />
+      <entry key="H4" value="16.924986414228705" />
+      <entry key="D1" value="25.421138285852763" />
+      <entry key="W1" value="141.10235200302552" />
     </decayedShown>
   </component>
   <component name="ProjectColorInfo">{
@@ -177,7 +175,7 @@
       <workItem from="1795159503504" duration="37039000" />
       <workItem from="1795609003697" duration="1093000" />
       <workItem from="1795610230197" duration="35346000" />
-      <workItem from="1796118762489" duration="2368000" />
+      <workItem from="1796118762489" duration="14613000" />
     </task>
     <task id="LOCAL-00001" summary="LLM引导高斯过程建模，具体是通过改变核函数长度尺度先验来引导GP代理模型构建">
       <option name="closed" value="true" />
@@ -291,7 +289,15 @@
       <option name="project" value="LOCAL" />
       <updated>1796118892845</updated>
     </task>
-    <option name="localTasksCounter" value="15" />
+    <task id="LOCAL-00015" summary="针对采集阶段对LLM提出的走廊进行修改，确保LLM在采集阶段提出的建议被调用">
+      <option name="closed" value="true" />
+      <created>1796132467193</created>
+      <option name="number" value="00015" />
+      <option name="presentableId" value="LOCAL-00015" />
+      <option name="project" value="LOCAL" />
+      <updated>1796132467193</updated>
+    </task>
+    <option name="localTasksCounter" value="16" />
     <servers />
   </component>
   <component name="TypeScriptGeneratedFilesManager">
@@ -333,6 +339,7 @@
     <MESSAGE value="实现LLM引导整个贝叶斯优化" />
     <MESSAGE value="让geostudio建模与计算能够直接接入循环中" />
     <MESSAGE value="修改大模型介入代理模型构建的里程碑" />
-    <option name="LAST_COMMIT_MESSAGE" value="修改大模型介入代理模型构建的里程碑" />
+    <MESSAGE value="针对采集阶段对LLM提出的走廊进行修改，确保LLM在采集阶段提出的建议被调用" />
+    <option name="LAST_COMMIT_MESSAGE" value="针对采集阶段对LLM提出的走廊进行修改，确保LLM在采集阶段提出的建议被调用" />
   </component>
 </project>
