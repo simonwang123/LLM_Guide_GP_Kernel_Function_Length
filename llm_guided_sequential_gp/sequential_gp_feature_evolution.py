@@ -669,21 +669,22 @@ def _case_dimensionless_ratios_fallback(case: dict) -> dict[str, float]:
     }
 
 
-def render_request(path: Path, context: dict, *, signature: str) -> None:
-    template = PROMPT_TEMPLATE.read_text(encoding="utf-8")
-    unsafe_list = ", ".join(context.get("unsafe_standalone_denominators") or sorted(candidates.UNSAFE_STANDALONE_DENOMINATORS))
-    if BRIEF_TOKEN in template:
-        rendered = template.replace(BRIEF_TOKEN, format_diagnostic_brief(context))
-        if DENOMINATOR_TOKEN in rendered:
-            rendered = rendered.replace(DENOMINATOR_TOKEN, unsafe_list)
-    elif CONTEXT_TOKEN in template:
-        payload = json.dumps(context, ensure_ascii=False, indent=2, allow_nan=False)
-        rendered = template.replace(CONTEXT_TOKEN, payload)
-    else:
-        raise ValueError("evolution prompt must contain a diagnostic brief or context placeholder")
-    prompt = rendered.encode("utf-8")
+def render_request(path: Path, context: dict, *, signature: str, prompt_text: str | None = None) -> None:
+    if prompt_text is None:
+        template = PROMPT_TEMPLATE.read_text(encoding="utf-8")
+        if BRIEF_TOKEN in template:
+            unsafe_list = ", ".join(
+                context.get("unsafe_standalone_denominators") or sorted(candidates.UNSAFE_STANDALONE_DENOMINATORS)
+            )
+            prompt_text = template.replace(BRIEF_TOKEN, format_diagnostic_brief(context))
+            prompt_text = prompt_text.replace(DENOMINATOR_TOKEN, unsafe_list)
+        elif CONTEXT_TOKEN in template:
+            payload = json.dumps(context, ensure_ascii=False, indent=2, allow_nan=False)
+            prompt_text = template.replace(CONTEXT_TOKEN, payload)
+        else:
+            raise ValueError("evolution prompt must contain a diagnostic brief or context placeholder")
     write_json(path / "context.json", context)
-    write_bytes(path / "prompt.md", prompt)
+    write_bytes(path / "prompt.md", prompt_text.encode("utf-8"))
     write_json(path / "request_manifest.json", {
         "schema_version": REQUEST_SCHEMA_VERSION, "stage": "feature_evolution", "sample_count": context["sample_count"],
         "signature": signature,

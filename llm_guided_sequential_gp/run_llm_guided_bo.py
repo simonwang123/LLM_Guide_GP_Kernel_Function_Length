@@ -24,15 +24,17 @@ import math
 from pathlib import Path
 import sys
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 from scipy.linalg import cho_solve
 from threadpoolctl import threadpool_limits
 
+from geostudio_automation.optimization_config import Constraint
 from geostudio_automation.sampling import point_key
 
 if __package__:
+    from . import generate_geostudio_feature_prompt as geostudio_feature_prompt
     from . import sequential_gp_acquisition as acq
     from . import sequential_gp_additive as additive
     from . import sequential_gp_bo_guidance as bo_guide
@@ -42,6 +44,7 @@ if __package__:
     from . import sequential_gp_llm as llm
     from . import sequential_gp_model as gp
 else:
+    import generate_geostudio_feature_prompt as geostudio_feature_prompt
     import sequential_gp_acquisition as acq
     import sequential_gp_additive as additive
     import sequential_gp_bo_guidance as bo_guide
@@ -206,6 +209,8 @@ def guidance_to_dict(guidance: acq.AcquisitionGuidance) -> dict[str, Any]:
         "cost_band_ratio": float(guidance.cost_band_ratio),
         "cost_tail_sigma_ratio": float(guidance.cost_tail_sigma_ratio),
         "pof_exponent": float(guidance.pof_exponent),
+        "boundary_min_pof": float(guidance.boundary_min_pof),
+        "boundary_pof_sigma": float(guidance.boundary_pof_sigma),
     }
 
 
@@ -220,6 +225,8 @@ def guidance_from_dict(data: Mapping[str, Any]) -> acq.AcquisitionGuidance:
         cost_band_ratio=float(data.get("cost_band_ratio", acq.DEFAULT_COST_BAND_RATIO)),
         cost_tail_sigma_ratio=float(data.get("cost_tail_sigma_ratio", 0.05)),
         pof_exponent=float(data.get("pof_exponent", acq.DEFAULT_POF_EXPONENT)),
+        boundary_min_pof=float(data.get("boundary_min_pof", acq.DEFAULT_BOUNDARY_MIN_POF)),
+        boundary_pof_sigma=float(data.get("boundary_pof_sigma", acq.DEFAULT_BOUNDARY_POF_SIGMA)),
     )
 
 
@@ -502,6 +509,7 @@ def maybe_run_feature_evolution(
     api: evolution.ApiSettings | None,
     restarts: int,
     seed: int,
+    prompt_renderer: Callable[[dict], str] | None = None,
 ) -> tuple[dict[str, list[dict[str, str]]], dict[str, list[dict[str, str]]], bool, list[str], int | None]:
     """Run upstream causal GP feature evolution when enabled and update near-miss challengers."""
     if feature_mode not in {"evolving_offline", "evolving_live"}:
@@ -537,7 +545,8 @@ def maybe_run_feature_evolution(
     if not (evo_dir / "request_manifest.json").is_file():
         rows_for_evo = [{"sample_index": idx + 1, **r} for idx, r in enumerate(revealed_rows)]
         ctx = evolution.make_context(rows_for_evo, x_unit, y, dict(namespace), active_map, baselines)
-        evolution.render_request(evo_dir, ctx, signature=f"bo_feat_t{n:04d}")
+        prompt_text = prompt_renderer(ctx) if prompt_renderer is not None else None
+        evolution.render_request(evo_dir, ctx, signature=f"bo_feat_t{n:04d}", prompt_text=prompt_text)
 
     api_arg = api if feature_mode == "evolving_live" else None
     raw_bytes, _ = evolution.request_reply(evo_dir, offline_file, api_arg)
@@ -737,6 +746,7 @@ def _run_bo_guidance_trigger(
             return state, True, reasons, {"status": "skipped_missing_reply", "meta": reply_meta}
         return state, True, reasons, {"status": "awaiting_reply", "dir": str(guidance_dir), "meta": reply_meta}
 
+    best_feas_cost = float(np.min(costs[feasible])) if np.any(feasible) else None
     new_state, apply_audit, err_msg = bo_guide.apply_bo_reply_safely(
         raw_bytes,
         state=state,
@@ -744,6 +754,9 @@ def _run_bo_guidance_trigger(
         train_namespace=ns_train,
         ref_namespace=ref_ns,
         geometry_eval=geometry_eval,
+        best_feasible_cost=best_feas_cost,
+        cost_band_ratio=state.guidance.cost_band_ratio,
+        cost_weights=cost_weights,
     )
     evolution.write_json(guidance_dir / "validation_audit.json", apply_audit)
     return new_state, True, reasons, {
@@ -1308,6 +1321,17 @@ def run_continuous_fem_step(
     costs = acq.analytic_cost_per_m(ns_tr, weights=cost_weights)
     best_feas_cost = float(np.min(costs[feas])) if np.any(feas) else None
 
+    prompt_renderer = None
+    if automated:
+        constraints = {
+            response: Constraint(constraint_limits[response], "<" if response in strict_constraints else "<=")
+            for response in gp.RESPONSES
+        }
+        prompt_renderer = partial(
+            geostudio_feature_prompt.render_prompt, step_dir=step_dir, records=records,
+            initial_count=len(seed_records), constraints=constraints, x=x_unit, namespace=ns_tr,
+            reference=ref_ns,
+        )
     active_map, challenger_map, new_near_miss, near_miss_notes, last_feat_trigger = maybe_run_feature_evolution(
         step_dir=step_dir,
         revealed_rows=records,
@@ -1323,6 +1347,7 @@ def run_continuous_fem_step(
         api=api,
         restarts=arm.restarts,
         seed=seed + next_step,
+        prompt_renderer=prompt_renderer,
     )
 
     specs, health = fit_calibrated_surrogates(

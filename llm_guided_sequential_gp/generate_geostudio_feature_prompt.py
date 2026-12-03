@@ -1,9 +1,10 @@
-"""Generate a feature proposal prompt from a saved GeoStudio BO prefix."""
+"""Render the GeoStudio BO feature proposal prompt for a live or saved prefix."""
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 import statistics
@@ -13,11 +14,18 @@ import numpy as np
 from geostudio_automation.optimization_config import Constraint, ExperimentConfig
 from geostudio_automation.optimization_evaluation import GeometryDomain
 
-from . import sequential_gp_acquisition as acq
-from . import sequential_gp_feature_candidates as candidates
-from . import sequential_gp_feature_evolution_policy as feature_policy
-from . import sequential_gp_model as gp
-from . import sequential_gp_primitives as primitives
+if __package__:
+    from . import sequential_gp_acquisition as acq
+    from . import sequential_gp_feature_candidates as candidates
+    from . import sequential_gp_feature_evolution_policy as feature_policy
+    from . import sequential_gp_model as gp
+    from . import sequential_gp_primitives as primitives
+else:
+    import sequential_gp_acquisition as acq
+    import sequential_gp_feature_candidates as candidates
+    import sequential_gp_feature_evolution_policy as feature_policy
+    import sequential_gp_model as gp
+    import sequential_gp_primitives as primitives
 
 
 RESPONSES = dict(zip(gp.RESPONSES, ("C1", "C2", "C3"), strict=True))
@@ -70,11 +78,11 @@ class OnlinePoint:
         return f"B{self.step:02d}"
 
 
-def read_online_points(root: Path, records: list[dict], cutoff_step: int) -> list[OnlinePoint]:
+def read_online_points(
+    root: Path, records: Sequence[Mapping], cutoff_step: int, initial_count: int,
+) -> list[OnlinePoint]:
     points = []
-    for index, record in enumerate(records):
-        if record["phase"] == "imported_initial":
-            continue
+    for index, record in enumerate(records[initial_count:], start=initial_count):
         step = int(record["attempt"])
         if step >= cutoff_step:
             raise ValueError(f"Observation at step {step} falls outside the feature request prefix")
@@ -146,7 +154,7 @@ def contrast_pair(
 
 
 def findings(
-    points: list[OnlinePoint], constraints: dict[str, Constraint], x: np.ndarray,
+    points: list[OnlinePoint], constraints: Mapping[str, Constraint], x: np.ndarray,
 ) -> tuple[list[str], dict[str, list[tuple[OnlinePoint, float]]]]:
     lines = [
         "## 3. 求解前预测与 FEM 实测",
@@ -195,7 +203,7 @@ def findings(
 
 def contrast_section(
     pairs: dict[str, list[tuple[OnlinePoint, float]]], context: dict,
-    namespace: dict[str, np.ndarray], reference: dict[str, np.ndarray], x: np.ndarray,
+    namespace: Mapping[str, np.ndarray], reference: Mapping[str, np.ndarray], x: np.ndarray,
 ) -> list[str]:
     lines = [
         "## 4. 相近断面对照与空间残差",
@@ -385,7 +393,6 @@ def generate_prompt(root: Path, sample_count: int) -> str:
         available = ", ".join(str(ctx["sample_count"]) for _, ctx in requests) or "none"
         raise ValueError(f"Expected one feature request at t={sample_count}. Available sample counts: {available}")
     request, context = matching[0]
-    cutoff_step = int(request.parent.name.removeprefix("step_"))
     records = gp.read_json(root / "bo_state.json")["records"][:sample_count]
     if len(records) != sample_count:
         raise ValueError(f"Expected {sample_count} observations in bo_state.json")
@@ -403,8 +410,6 @@ def generate_prompt(root: Path, sample_count: int) -> str:
     if GeometryDomain(engineering_config).fingerprint != config["template_fingerprint"]:
         raise ValueError("GeoStudio template content differs from the saved run")
 
-    points = read_online_points(root, records, cutoff_step)
-    initial = len(records) - len(points)
     designs = np.array([[r[key] for key in gp.VARIABLES] for r in records], dtype=float)
     x = acq.physical_to_unit(designs)
     geometry = acq.GeometryEvaluator(primitives.DamGeometryConfig(template_path=template))
@@ -412,8 +417,39 @@ def generate_prompt(root: Path, sample_count: int) -> str:
     if not valid.all():
         raise ValueError(f"Could not rebuild historical geometry: {errors[int(np.flatnonzero(~valid)[0])]}")
 
-    reference = acq.load_or_build_feasible_reference(geometry)
-    past_requests = [(p, c) for p, c in requests if p < request and c["sample_count"] < sample_count]
+    initial_count = next(
+        (i for i, record in enumerate(records) if record["phase"] == "continuous_fem"), len(records)
+    )
+    return render_prompt(
+        context, step_dir=request.parent, records=records, initial_count=initial_count,
+        constraints=constraints, x=x, namespace=namespace,
+        reference=acq.load_or_build_feasible_reference(geometry),
+    )
+
+
+def render_prompt(
+    context: dict,
+    *,
+    step_dir: Path,
+    records: Sequence[Mapping],
+    initial_count: int,
+    constraints: Mapping[str, Constraint],
+    x: np.ndarray,
+    namespace: Mapping[str, np.ndarray],
+    reference: Mapping[str, np.ndarray],
+) -> str:
+    """Render from the current prefix and prior step artifacts before saving this request."""
+    root = step_dir.parent.parent
+    sample_count = context["sample_count"]
+    cutoff_step = int(step_dir.name.removeprefix("step_"))
+    points = read_online_points(root, records, cutoff_step, initial_count)
+    past_requests = []
+    for path in sorted(root.glob("steps/step_*/feature_evolution/context.json")):
+        if int(path.parent.parent.name.removeprefix("step_")) < cutoff_step:
+            saved_context = gp.read_json(path)
+            if saved_context["sample_count"] < sample_count:
+                past_requests.append((path.parent, saved_context))
+
     lines = [
         f"# {root.name} 累计 {sample_count} 个观测的代理模型特征提案",
         "",
@@ -421,7 +457,7 @@ def generate_prompt(root: Path, sample_count: int) -> str:
         "",
         "你是水工岩土数值建模专家。请为坝体约束 GP 提出可检验的几何衍生特征。"
         "优先解释接近工程上限时反复出现的预测偏差。程序负责拟合、验证和决定是否采用。",
-        f"本轮为 `{request.parent.name}` 选点前的特征进化。已揭晓 {initial} 个初始样本和 "
+        f"本轮为 `{step_dir.name}` 选点前的特征进化。已揭晓 {initial_count} 个初始样本和 "
         f"{len(points)} 个新增样本。最新观测为 `{records[-1]['design_id']}`。B 开头的编号表示 BO 评估步。",
         "",
         "| 响应 | 说明 | 约束 mm |",
@@ -470,15 +506,15 @@ def generate_prompt(root: Path, sample_count: int) -> str:
         ]
         lines.append(f"| {label} | {' | '.join(groups)} |")
 
-    if points and initial:
+    if points and initial_count:
         lines.extend([
             "",
-            f"| 设计量 | {initial} 个初始断面 | 最近 {min(len(points), BATCH_SIZE)} 个新增断面 |",
+            f"| 设计量 | {initial_count} 个初始断面 | 最近 {min(len(points), BATCH_SIZE)} 个新增断面 |",
             "|---|---:|---:|",
         ])
         recent = [p.index for p in points[-BATCH_SIZE:]]
         for name in ("x2", "x3", "x6", "x8"):
-            a, b = namespace[name][:initial], namespace[name][recent]
+            a, b = namespace[name][:initial_count], namespace[name][recent]
             lines.append(f"| `{name}` | {a.min():.3f}–{a.max():.3f} | {b.min():.3f}–{b.max():.3f} |")
 
     diagnostics, pairs = findings(points, constraints, x)

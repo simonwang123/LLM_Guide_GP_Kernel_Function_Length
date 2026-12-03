@@ -61,6 +61,11 @@ DEFAULT_KAPPA_MAX = 2.5
 DEFAULT_BOUNDARY_WIDTH_FRAC = 0.15
 DEFAULT_COST_BAND_RATIO = 1.05
 DEFAULT_POF_EXPONENT = 2.0
+DEFAULT_EXPLOIT_REL_SCALE_FLOOR = 5e-6
+DEFAULT_MIN_NORM_SCALE = 1e-3
+DEFAULT_BOUNDARY_MIN_POF = 0.06
+DEFAULT_BOUNDARY_POF_SIGMA = 0.02
+DEFAULT_FRONTIER_MIN_REF_SAMPLES = 48
 
 
 @dataclass(frozen=True)
@@ -98,6 +103,8 @@ class AcquisitionGuidance:
     cost_band_ratio: float = DEFAULT_COST_BAND_RATIO
     cost_tail_sigma_ratio: float = 0.05
     pof_exponent: float = DEFAULT_POF_EXPONENT
+    boundary_min_pof: float = DEFAULT_BOUNDARY_MIN_POF
+    boundary_pof_sigma: float = DEFAULT_BOUNDARY_POF_SIGMA
 
     def normalized_modes(self, *, has_challenger: bool) -> dict[str, float]:
         raw = {
@@ -445,10 +452,47 @@ def calibrate_constraint_kappas(
     return kappas
 
 
+def select_frontier_reference_mask(
+    ref_namespace: Mapping[str, np.ndarray],
+    *,
+    best_feasible_cost: float | None,
+    cost_band_ratio: float = DEFAULT_COST_BAND_RATIO,
+    cost_weights: Mapping[str, float] = DEFAULT_COST_WEIGHTS,
+    min_samples: int = DEFAULT_FRONTIER_MIN_REF_SAMPLES,
+) -> np.ndarray | None:
+    """Select the active low-cost frontier subset inside ``ref_namespace`` for corridor calibration."""
+    if (
+        best_feasible_cost is None
+        or not math.isfinite(best_feasible_cost)
+        or best_feasible_cost <= 0.0
+        or not ref_namespace
+    ):
+        return None
+    if not all(area in ref_namespace for area in cost_weights):
+        return None
+    ref_costs = analytic_cost_per_m(ref_namespace, weights=cost_weights)
+    n = len(ref_costs)
+    if n == 0:
+        return None
+    band_mask = ref_costs <= float(cost_band_ratio) * float(best_feasible_cost)
+    if int(np.sum(band_mask)) >= min(min_samples, n):
+        return band_mask
+    take = min(max(1, int(min_samples)), n)
+    cheapest_idx = np.argpartition(ref_costs, take - 1)[:take]
+    mask = np.zeros(n, dtype=bool)
+    mask[cheapest_idx] = True
+    return mask
+
+
 def validate_corridor_rule(
     rule_spec: Mapping[str, object],
     train_namespace: Mapping[str, np.ndarray],
     ref_namespace: Mapping[str, np.ndarray],
+    *,
+    best_feasible_cost: float | None = None,
+    cost_band_ratio: float = DEFAULT_COST_BAND_RATIO,
+    cost_weights: Mapping[str, float] = DEFAULT_COST_WEIGHTS,
+    min_frontier_samples: int = DEFAULT_FRONTIER_MIN_REF_SAMPLES,
 ) -> CorridorRule:
     """Validate an LLM-proposed physical safety-corridor rule using DC-GPL AST checks."""
     name = str(rule_spec["name"]).strip()
@@ -486,16 +530,29 @@ def validate_corridor_rule(
             raise ValueError(
                 f"corridor rule skewness too high on feasible reference (skew={skew:.2f})"
             )
-    q25, q75 = (float(v) for v in np.quantile(ref_vals, [0.25, 0.75]))
+
+    frontier_mask = select_frontier_reference_mask(
+        ref_namespace,
+        best_feasible_cost=best_feasible_cost,
+        cost_band_ratio=cost_band_ratio,
+        cost_weights=cost_weights,
+        min_samples=min_frontier_samples,
+    )
+    calib_vals = ref_vals[frontier_mask] if frontier_mask is not None else ref_vals
+    q25, q75 = (float(v) for v in np.quantile(calib_vals, [0.25, 0.75]))
     iqr = q75 - q25
-    fallback_span = float(np.std(ref_vals)) or float(np.ptp(ref_vals))
+    fallback_span = float(np.std(calib_vals)) or float(np.ptp(calib_vals))
+    if iqr <= 1e-9 and fallback_span <= 1e-9:
+        q25, q75 = (float(v) for v in np.quantile(ref_vals, [0.25, 0.75]))
+        iqr = q75 - q25
+        fallback_span = float(np.std(ref_vals)) or float(np.ptp(ref_vals))
     scale = max(iqr * 0.5, fallback_span * 0.25, 1e-6)
 
     if "quantile_cutoff" in rule_spec and rule_spec["quantile_cutoff"] is not None:
         q = float(rule_spec["quantile_cutoff"])
         if not 0.01 <= q <= 0.99:
             raise ValueError("quantile_cutoff must lie in [0.01, 0.99]")
-        threshold = float(np.quantile(ref_vals, q))
+        threshold = float(np.quantile(calib_vals, q))
     elif "threshold" in rule_spec and rule_spec["threshold"] is not None:
         threshold = float(rule_spec["threshold"])
         if not math.isfinite(threshold):
@@ -577,18 +634,38 @@ def _active_feature_names_for_fitted(fitted: tuple, formulas: Sequence[dict]) ->
     return [f["name"] for f in formulas]
 
 
-def _robust_normalize(values: np.ndarray, fixed_scale: float | None = None) -> tuple[np.ndarray, float]:
-    """Scale nonnegative scores into a comparable ~[0, 1] range."""
+def _component_min_scales(best_feasible_cost: float | None) -> dict[str, float]:
+    """Return strictly positive scale floors preventing vanishing batch peaks from blowing up polish."""
+    if best_feasible_cost is not None and math.isfinite(best_feasible_cost) and best_feasible_cost > 0.0:
+        exp_floor = max(DEFAULT_EXPLOIT_REL_SCALE_FLOOR * float(best_feasible_cost), DEFAULT_MIN_NORM_SCALE)
+    else:
+        exp_floor = DEFAULT_MIN_NORM_SCALE
+    return {
+        "exploit": exp_floor,
+        "boundary": DEFAULT_MIN_NORM_SCALE,
+        "model": DEFAULT_MIN_NORM_SCALE,
+    }
+
+
+def _robust_normalize(
+    values: np.ndarray,
+    fixed_scale: float | None = None,
+    *,
+    min_scale: float = STD_EPS,
+) -> tuple[np.ndarray, float]:
+    """Scale nonnegative scores into a comparable ~[0, 1] range with a safe denominator floor."""
     arr = np.asarray(values, dtype=float)
+    floor = max(float(min_scale), STD_EPS)
     if len(arr) == 0:
-        return arr, 1.0
+        return arr, max(floor, 1.0) if fixed_scale is None else max(float(fixed_scale), floor)
     if fixed_scale is not None:
-        denom = fixed_scale if fixed_scale > 0.0 else 1.0
+        denom = max(float(fixed_scale), floor) if float(fixed_scale) > 0.0 else max(floor, 1.0)
         return arr / denom, denom
     peak = float(np.max(arr))
     if not math.isfinite(peak) or peak <= STD_EPS:
-        return np.zeros_like(arr), 1.0
-    return arr / peak, peak
+        return np.zeros_like(arr), max(floor, 1.0)
+    denom = max(peak, floor)
+    return arr / denom, denom
 
 
 def _smooth_cost_band(
@@ -605,6 +682,21 @@ def _smooth_cost_band(
     sigma = max(tail_sigma_ratio * best_feasible_cost, 1.0)
     excess = np.maximum(costs - limit, 0.0)
     return np.exp(-0.5 * (excess / sigma) ** 2)
+
+
+def _smooth_pof_gate(
+    joint_pof: np.ndarray,
+    best_feasible_cost: float | None,
+    *,
+    min_pof: float = DEFAULT_BOUNDARY_MIN_POF,
+    pof_sigma: float = DEFAULT_BOUNDARY_POF_SIGMA,
+) -> np.ndarray:
+    """Suppress boundary/model exploration on deep-infeasible points below ``min_pof``."""
+    if best_feasible_cost is None or not math.isfinite(best_feasible_cost) or min_pof <= 0.0:
+        return np.ones(len(joint_pof), dtype=float)
+    sigma = max(float(pof_sigma), 1e-4)
+    shortfall = np.maximum(float(min_pof) - np.asarray(joint_pof, dtype=float), 0.0)
+    return np.exp(-0.5 * (shortfall / sigma) ** 2)
 
 
 def score_candidates(
@@ -759,13 +851,26 @@ def score_candidates(
         band_ratio=guide.cost_band_ratio,
         tail_sigma_ratio=guide.cost_tail_sigma_ratio,
     )
-    boundary_raw *= cost_band
-    model_raw *= cost_band
+    pof_gate = _smooth_pof_gate(
+        joint_pof,
+        best_feasible_cost,
+        min_pof=guide.boundary_min_pof,
+        pof_sigma=guide.boundary_pof_sigma,
+    )
+    boundary_raw *= cost_band * pof_gate
+    model_raw *= cost_band * pof_gate
 
     scales_in = fixed_scales or {}
-    exploit_norm, s_exp = _robust_normalize(exploit_raw, scales_in.get("exploit"))
-    boundary_norm, s_bnd = _robust_normalize(boundary_raw, scales_in.get("boundary"))
-    model_norm, s_mod = _robust_normalize(model_raw, scales_in.get("model"))
+    min_scales = _component_min_scales(best_feasible_cost)
+    exploit_norm, s_exp = _robust_normalize(
+        exploit_raw, scales_in.get("exploit"), min_scale=min_scales["exploit"]
+    )
+    boundary_norm, s_bnd = _robust_normalize(
+        boundary_raw, scales_in.get("boundary"), min_scale=min_scales["boundary"]
+    )
+    model_norm, s_mod = _robust_normalize(
+        model_raw, scales_in.get("model"), min_scale=min_scales["model"]
+    )
 
     modes = guide.normalized_modes(has_challenger=has_any_challenger)
     combined_valid = (
@@ -1084,9 +1189,10 @@ def optimize_acquisition(
                 peak = float(np.max(values))
                 return peak if math.isfinite(peak) and peak > STD_EPS else 0.0
 
-            # Normalize over the combined global+local pool so local TR exploit peaks never collapse s_exp.
+            # Normalize over the combined global+local pool with scale floors so vanishing batch peaks cannot blow up polish.
+            min_scales = _component_min_scales(best_feasible_cost)
             fixed_scales = {
-                name: max(_peak_or_zero(g_raw), _peak_or_zero(l_raw)) or 1.0
+                name: max(_peak_or_zero(g_raw), _peak_or_zero(l_raw), min_scales[name])
                 for name, g_raw, l_raw in (
                     ("exploit", global_scores.exploit_raw, local_scores.exploit_raw),
                     ("boundary", global_scores.boundary_raw, local_scores.boundary_raw),
@@ -1147,6 +1253,12 @@ def optimize_acquisition(
             seeds.append(cand)
             if len(seeds) >= top_k_polish:
                 break
+    if polish_maxfev > 0 and top_k_polish > 0 and semantic_seeds is not None and len(semantic_seeds) > 0:
+        for sem_row in np.clip(np.atleast_2d(np.asarray(semantic_seeds, dtype=float)), 0.0, 1.0):
+            if excluded_points and point_key(sem_row) in excluded_points:
+                continue
+            if all(float(np.linalg.norm(sem_row - prev)) >= 0.05 for prev in seeds):
+                seeds.append(sem_row)
 
     def _neg_acq(vec: np.ndarray) -> float:
         clipped = np.clip(vec, 0.0, 1.0)
