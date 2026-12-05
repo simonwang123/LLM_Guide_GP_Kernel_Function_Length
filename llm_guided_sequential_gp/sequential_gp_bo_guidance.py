@@ -317,7 +317,8 @@ def _compute_frontier_diagnostics(
     train_namespace: Mapping[str, np.ndarray],
     *,
     best_cost: float | None,
-    cost_band_ratio: float = acq.DEFAULT_COST_BAND_RATIO,
+    best_pos: int | None = None,
+    cost_band_ratio: float = acq.DEFAULT_CORRIDOR_FRONTIER_RATIO,
     min_contrast_samples: int = 6,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     """Compute feasible-vs-infeasible contrasts and correlations on the active low-cost frontier."""
@@ -354,6 +355,11 @@ def _compute_frontier_diagnostics(
     if contrast_mask is not None:
         ns_sub = {k: v[contrast_mask] for k, v in ns_extended.items()}
         frontier_contrast = _compute_primitive_contrast(ns_sub, feas_arr[contrast_mask], top_k=10)
+        if best_pos is not None:
+            for row in frontier_contrast:
+                prim = row["primitive"]
+                if prim in ns_extended:
+                    row["incumbent_val"] = round(float(ns_extended[prim][best_pos]), 4)
         if int(np.sum(contrast_mask)) >= min_contrast_samples:
             ns_train_sub = {k: v[contrast_mask] for k, v in train_namespace.items()}
             resp_sub = {r: resp_arrays[r][contrast_mask] for r in gp.RESPONSES}
@@ -362,6 +368,7 @@ def _compute_frontier_diagnostics(
     frontier_summary = {
         "cost_band_ratio": round(ratio, 4),
         "frontier_cost_ceiling": round(frontier_ceiling, 2),
+        "seed_cost_ceiling": round(float(best_cost) * float(acq.DEFAULT_SEED_COST_RATIO), 2),
         "in_band_total": int(np.sum(strict_band)),
         "in_band_feasible": int(np.sum(in_band_feas)),
         "in_band_infeasible": int(np.sum(strict_band & ~feas_arr)),
@@ -450,7 +457,8 @@ def make_bo_context(
         ns_extended,
         train_namespace,
         best_cost=best_cost,
-        cost_band_ratio=float(guide.cost_band_ratio),
+        best_pos=best_pos,
+        cost_band_ratio=max(float(guide.cost_band_ratio), float(acq.DEFAULT_CORRIDOR_FRONTIER_RATIO)),
     )
 
     health_clean: dict[str, dict[str, Any]] = {}
@@ -596,16 +604,18 @@ def format_bo_diagnostic_brief(context: Mapping[str, Any]) -> str:
     if frontier:
         lines.append("")
         lines.append("### Low-Cost Frontier Summary & Local Contrast (Primary Guidance Basis)")
+        seed_ceil = frontier.get("seed_cost_ceiling", frontier["frontier_cost_ceiling"])
         lines.append(
-            f"- **Active frontier cost ceiling (`{frontier['cost_band_ratio']:.2f}x` incumbent)**: "
+            f"- **Active frontier calibration band (`{frontier['cost_band_ratio']:.2f}x` incumbent)**: "
             f"`{frontier['frontier_cost_ceiling']:,.2f}` | In-band observations: "
             f"{frontier['in_band_feasible']}/{frontier['in_band_total']} feasible "
             f"({frontier['in_band_infeasible']} infeasible) | Contrast subset: `{frontier['contrast_basis']}`"
         )
         lines.append(
-            "- **Calibration & seed policy**: `corridor_rules` quantile cutoffs are calibrated on the "
-            "low-cost frontier of the feasible reference domain; any `semantic_seeds` costing above "
-            f"`{frontier['frontier_cost_ceiling']:,.2f}` will be rejected."
+            "- **Calibration & seed guidance**: `corridor_rules` cutoffs are calibrated on the low-cost "
+            "frontier (with global scale protection against sharp cliffs); avoid rules already saturated "
+            "at the incumbent. For `semantic_seeds`, perturb 1–2 promising low-cost variations around the "
+            f"incumbent below `{seed_ceil:,.2f}` whenever stagnation or an infeasible streak occurs."
         )
         feas_ranges = frontier.get("frontier_feasible_design_ranges") or {}
         if feas_ranges:
@@ -618,11 +628,12 @@ def format_bo_diagnostic_brief(context: Mapping[str, Any]) -> str:
     frontier_contrast = context.get("frontier_contrast_table") or ()
     if frontier_contrast:
         lines.append("")
-        lines.append("| Frontier Primitive / Ratio | Feasible Q25 | Feasible Med | Feasible Q75 | Infeasible Med | Std Shift | Hint |")
-        lines.append("|---|---:|---:|---:|---:|---:|---|")
+        lines.append("| Frontier Primitive / Ratio | Incumbent | Feasible Q25 | Feasible Med | Feasible Q75 | Infeasible Med | Std Shift | Hint |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---|")
         for row in frontier_contrast:
+            inc_val = row.get("incumbent_val", "-")
             lines.append(
-                f"| `{row['primitive']}` | {row['feasible_q25']} | {row['feasible_median']} | "
+                f"| `{row['primitive']}` | {inc_val} | {row['feasible_q25']} | {row['feasible_median']} | "
                 f"{row['feasible_q75']} | {row['infeasible_median']} | "
                 f"{row['standardized_shift']:+.2f} | `{row['direction_hint']}` |"
             )
@@ -786,7 +797,7 @@ def _validate_semantic_seeds(
     geometry_eval: acq.GeometryEvaluator,
     *,
     best_feasible_cost: float | None = None,
-    cost_band_ratio: float = acq.DEFAULT_COST_BAND_RATIO,
+    cost_band_ratio: float = acq.DEFAULT_SEED_COST_RATIO,
     cost_weights: Mapping[str, float] = acq.DEFAULT_COST_WEIGHTS,
 ) -> tuple[np.ndarray, list[dict[str, Any]], list[dict[str, Any]]]:
     if not isinstance(raw_seeds, list):
@@ -867,6 +878,8 @@ def validate_bo_reply(
     geometry_eval: acq.GeometryEvaluator,
     best_feasible_cost: float | None = None,
     cost_band_ratio: float = acq.DEFAULT_COST_BAND_RATIO,
+    frontier_ratio: float = acq.DEFAULT_CORRIDOR_FRONTIER_RATIO,
+    seed_cost_ratio: float = acq.DEFAULT_SEED_COST_RATIO,
     cost_weights: Mapping[str, float] = acq.DEFAULT_COST_WEIGHTS,
 ) -> tuple[acq.AcquisitionGuidance, np.ndarray, dict[str, Any]]:
     """Strictly parse and validate an LLM BO-guidance reply with per-rule/seed filtering.
@@ -910,7 +923,7 @@ def validate_bo_reply(
                 train_namespace,
                 ref_namespace,
                 best_feasible_cost=best_feasible_cost,
-                cost_band_ratio=cost_band_ratio,
+                cost_band_ratio=frontier_ratio,
                 cost_weights=cost_weights,
             )
             if rule.name in seen_names:
@@ -933,11 +946,30 @@ def validate_bo_reply(
     if beta_clean > 0.0 and not effective_rules:
         weight_notes.append("all_corridor_rules_rejected_beta_zeroed")
 
+    frontier_mask = acq.select_frontier_reference_mask(
+        ref_namespace,
+        best_feasible_cost=best_feasible_cost,
+        cost_band_ratio=frontier_ratio,
+        cost_weights=cost_weights,
+    )
+    frontier_saturation: dict[str, float] = {}
+    if effective_rules and ref_namespace:
+        eval_ns = (
+            {k: v[frontier_mask] for k, v in ref_namespace.items()}
+            if frontier_mask is not None else ref_namespace
+        )
+        for rule in effective_rules:
+            prior_vals = acq.evaluate_corridor_prior((rule,), eval_ns, floor=acq.DEFAULT_CORRIDOR_FLOOR)
+            sat_frac = float(np.mean(prior_vals > 0.95)) if len(prior_vals) > 0 else 0.0
+            frontier_saturation[rule.name] = round(sat_frac, 4)
+            if sat_frac > 0.85:
+                weight_notes.append(f"rule_{rule.name}_saturated_on_frontier")
+
     seeds_unit, accepted_seeds_meta, rejected_seeds = _validate_semantic_seeds(
         obj["semantic_seeds"],
         geometry_eval,
         best_feasible_cost=best_feasible_cost,
-        cost_band_ratio=cost_band_ratio,
+        cost_band_ratio=seed_cost_ratio,
         cost_weights=cost_weights,
     )
 
@@ -959,7 +991,9 @@ def validate_bo_reply(
         "requested_beta": round(beta_clean, 4),
         "applied_beta": round(effective_beta_req, 4),
         "corridor_calibration_basis": "low_cost_frontier" if has_frontier else "global_reference",
-        "frontier_cost_ceiling": round(float(best_feasible_cost) * float(cost_band_ratio), 2) if has_frontier else None,
+        "frontier_cost_ceiling": round(float(best_feasible_cost) * float(frontier_ratio), 2) if has_frontier else None,
+        "seed_cost_ceiling": round(float(best_feasible_cost) * float(seed_cost_ratio), 2) if has_frontier else None,
+        "frontier_saturation_by_rule": frontier_saturation,
         "accepted_corridor_rules": [asdict(r) for r in effective_rules],
         "rejected_corridor_rules": rejected_rules,
         "accepted_semantic_seeds": accepted_seeds_meta,
@@ -980,6 +1014,8 @@ def apply_bo_reply_safely(
     geometry_eval: acq.GeometryEvaluator,
     best_feasible_cost: float | None = None,
     cost_band_ratio: float = acq.DEFAULT_COST_BAND_RATIO,
+    frontier_ratio: float = acq.DEFAULT_CORRIDOR_FRONTIER_RATIO,
+    seed_cost_ratio: float = acq.DEFAULT_SEED_COST_RATIO,
     cost_weights: Mapping[str, float] = acq.DEFAULT_COST_WEIGHTS,
 ) -> tuple[GuidanceState, dict[str, Any], str | None]:
     """Validate an LLM reply and update ``GuidanceState``, keeping incumbent state on error."""
@@ -991,6 +1027,8 @@ def apply_bo_reply_safely(
             geometry_eval=geometry_eval,
             best_feasible_cost=best_feasible_cost,
             cost_band_ratio=cost_band_ratio,
+            frontier_ratio=frontier_ratio,
+            seed_cost_ratio=seed_cost_ratio,
             cost_weights=cost_weights,
         )
     except (TypeError, ValueError) as err:

@@ -211,6 +211,7 @@ def guidance_to_dict(guidance: acq.AcquisitionGuidance) -> dict[str, Any]:
         "pof_exponent": float(guidance.pof_exponent),
         "boundary_min_pof": float(guidance.boundary_min_pof),
         "boundary_pof_sigma": float(guidance.boundary_pof_sigma),
+        "boundary_pof_floor": float(guidance.boundary_pof_floor),
     }
 
 
@@ -223,10 +224,11 @@ def guidance_from_dict(data: Mapping[str, Any]) -> acq.AcquisitionGuidance:
         step_age=int(data["step_age"]),
         corridor_floor=float(data.get("corridor_floor", acq.DEFAULT_CORRIDOR_FLOOR)),
         cost_band_ratio=float(data.get("cost_band_ratio", acq.DEFAULT_COST_BAND_RATIO)),
-        cost_tail_sigma_ratio=float(data.get("cost_tail_sigma_ratio", 0.05)),
+        cost_tail_sigma_ratio=float(data.get("cost_tail_sigma_ratio", acq.DEFAULT_COST_TAIL_SIGMA_RATIO)),
         pof_exponent=float(data.get("pof_exponent", acq.DEFAULT_POF_EXPONENT)),
         boundary_min_pof=float(data.get("boundary_min_pof", acq.DEFAULT_BOUNDARY_MIN_POF)),
         boundary_pof_sigma=float(data.get("boundary_pof_sigma", acq.DEFAULT_BOUNDARY_POF_SIGMA)),
+        boundary_pof_floor=float(data.get("boundary_pof_floor", acq.DEFAULT_BOUNDARY_POF_FLOOR)),
     )
 
 
@@ -756,6 +758,8 @@ def _run_bo_guidance_trigger(
         geometry_eval=geometry_eval,
         best_feasible_cost=best_feas_cost,
         cost_band_ratio=state.guidance.cost_band_ratio,
+        frontier_ratio=acq.DEFAULT_CORRIDOR_FRONTIER_RATIO,
+        seed_cost_ratio=acq.DEFAULT_SEED_COST_RATIO,
         cost_weights=cost_weights,
     )
     evolution.write_json(guidance_dir / "validation_audit.json", apply_audit)

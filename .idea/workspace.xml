@@ -10,13 +10,12 @@
     <option name="selectedModelId" value="auto" />
   </component>
   <component name="ChangeListManager">
-    <list default="true" id="03cc5731-443d-4c81-9cf3-31d9856830d6" name="更改" comment="序贯阶段的提示词进行改善">
+    <list default="true" id="03cc5731-443d-4c81-9cf3-31d9856830d6" name="更改" comment="将新版提示词接入序贯优化程序入口。并修复后期 exploit 归一化分母坍缩，并给边界探索加可行概率下限，同时修复让 corridor_rules 和 semantic_seeds 基于“当前低成本前沿”而非全局均匀分布">
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/generate_geostudio_feature_prompt.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/generate_geostudio_feature_prompt.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/run_llm_guided_bo.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/run_llm_guided_bo.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_acquisition.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_acquisition.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_bo_guidance.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_bo_guidance.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_feature_evolution.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_feature_evolution.py" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -59,23 +58,23 @@
   </component>
   <component name="NextEditCompletionFeaturesState">
     <decayedCancelled>
-      <entry key="MS100" value="1.0000000020955848" />
-      <entry key="MS500" value="1.0183764257857963" />
-      <entry key="S2" value="1.3681842963861752" />
-      <entry key="S5" value="1.6705421837890844" />
-      <entry key="S10" value="1.8188664016731206" />
-      <entry key="S30" value="1.935558647600005" />
-      <entry key="S60" value="1.9672428069518042" />
-      <entry key="M2" value="1.9834850313819585" />
-      <entry key="M5" value="1.9933819536727633" />
-      <entry key="M10" value="2.010435143206565" />
-      <entry key="M15" value="2.1404630647017875" />
-      <entry key="M30" value="3.6253692249124394" />
-      <entry key="H1" value="7.657586890679174" />
-      <entry key="H2" value="12.618365557303639" />
-      <entry key="H4" value="16.58366375248034" />
-      <entry key="D1" value="28.964374025299172" />
-      <entry key="W1" value="145.0018252441924" />
+      <entry key="MS100" value="1.0" />
+      <entry key="MS500" value="1.0000000128113702" />
+      <entry key="S2" value="1.0108224705086173" />
+      <entry key="S5" value="1.2154343467867834" />
+      <entry key="S10" value="1.812702606935979" />
+      <entry key="S30" value="3.549516645453658" />
+      <entry key="S60" value="4.539033327944177" />
+      <entry key="M2" value="5.1973323541494185" />
+      <entry key="M5" value="5.659563358457687" />
+      <entry key="M10" value="5.839463727842192" />
+      <entry key="M15" value="6.02163164530537" />
+      <entry key="M30" value="7.541917271426565" />
+      <entry key="H1" value="11.5834824303432" />
+      <entry key="H2" value="16.561376969721003" />
+      <entry key="H4" value="20.54719395158562" />
+      <entry key="D1" value="32.9541512711228" />
+      <entry key="W1" value="148.99482131423906" />
     </decayedCancelled>
     <decayedSelected>
       <entry key="MS100" value="0.0" />
@@ -97,23 +96,23 @@
       <entry key="W1" value="0.0" />
     </decayedSelected>
     <decayedShown>
-      <entry key="MS100" value="0.96593632981823" />
-      <entry key="MS500" value="1.008588069354822" />
-      <entry key="S2" value="1.3510875934495656" />
-      <entry key="S5" value="1.6585125086269468" />
-      <entry key="S10" value="1.8115681467756855" />
-      <entry key="S30" value="1.9327881368070812" />
-      <entry key="S60" value="1.9658116170440885" />
-      <entry key="M2" value="1.9827576564539704" />
-      <entry key="M5" value="1.9930881368259916" />
-      <entry key="M10" value="2.0102866817857836" />
-      <entry key="M15" value="2.1403548037829725" />
-      <entry key="M30" value="3.6252507931320275" />
-      <entry key="H1" value="7.657432558400413" />
-      <entry key="H2" value="12.618227623045676" />
-      <entry key="H4" value="16.58357014118655" />
-      <entry key="D1" value="28.964351493302168" />
-      <entry key="W1" value="145.00181911124696" />
+      <entry key="MS100" value="0.9659363289248456" />
+      <entry key="MS500" value="0.9930925081422861" />
+      <entry key="S2" value="1.009068445809945" />
+      <entry key="S5" value="1.21451240825746" />
+      <entry key="S10" value="1.8116001833181954" />
+      <entry key="S30" value="3.5480304133674525" />
+      <entry key="S60" value="4.5378879092069955" />
+      <entry key="M2" value="5.19661557188927" />
+      <entry key="M5" value="5.659234610179218" />
+      <entry key="M10" value="5.839290605520887" />
+      <entry key="M15" value="6.021505555526102" />
+      <entry key="M30" value="7.541790022436465" />
+      <entry key="H1" value="11.583323960466057" />
+      <entry key="H2" value="16.56123689727206" />
+      <entry key="H4" value="20.54709918138846" />
+      <entry key="D1" value="32.954128522063" />
+      <entry key="W1" value="148.9948151494972" />
     </decayedShown>
   </component>
   <component name="ProjectColorInfo">{
@@ -180,7 +179,7 @@
       <workItem from="1795159503504" duration="37039000" />
       <workItem from="1795609003697" duration="1093000" />
       <workItem from="1795610230197" duration="35346000" />
-      <workItem from="1796118762489" duration="19225000" />
+      <workItem from="1796118762489" duration="34292000" />
     </task>
     <task id="LOCAL-00001" summary="LLM引导高斯过程建模，具体是通过改变核函数长度尺度先验来引导GP代理模型构建">
       <option name="closed" value="true" />
@@ -310,7 +309,15 @@
       <option name="project" value="LOCAL" />
       <updated>1796266588144</updated>
     </task>
-    <option name="localTasksCounter" value="17" />
+    <task id="LOCAL-00017" summary="将新版提示词接入序贯优化程序入口。并修复后期 exploit 归一化分母坍缩，并给边界探索加可行概率下限，同时修复让 corridor_rules 和 semantic_seeds 基于“当前低成本前沿”而非全局均匀分布">
+      <option name="closed" value="true" />
+      <created>1796270612911</created>
+      <option name="number" value="00017" />
+      <option name="presentableId" value="LOCAL-00017" />
+      <option name="project" value="LOCAL" />
+      <updated>1796270612911</updated>
+    </task>
+    <option name="localTasksCounter" value="18" />
     <servers />
   </component>
   <component name="TypeScriptGeneratedFilesManager">
@@ -354,6 +361,7 @@
     <MESSAGE value="修改大模型介入代理模型构建的里程碑" />
     <MESSAGE value="针对采集阶段对LLM提出的走廊进行修改，确保LLM在采集阶段提出的建议被调用" />
     <MESSAGE value="序贯阶段的提示词进行改善" />
-    <option name="LAST_COMMIT_MESSAGE" value="序贯阶段的提示词进行改善" />
+    <MESSAGE value="将新版提示词接入序贯优化程序入口。并修复后期 exploit 归一化分母坍缩，并给边界探索加可行概率下限，同时修复让 corridor_rules 和 semantic_seeds 基于“当前低成本前沿”而非全局均匀分布" />
+    <option name="LAST_COMMIT_MESSAGE" value="将新版提示词接入序贯优化程序入口。并修复后期 exploit 归一化分母坍缩，并给边界探索加可行概率下限，同时修复让 corridor_rules 和 semantic_seeds 基于“当前低成本前沿”而非全局均匀分布" />
   </component>
 </project>

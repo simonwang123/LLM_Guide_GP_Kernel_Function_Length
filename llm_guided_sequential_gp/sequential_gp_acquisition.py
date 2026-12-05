@@ -59,12 +59,18 @@ STD_EPS = 1e-12
 DEFAULT_CORRIDOR_FLOOR = 0.10
 DEFAULT_KAPPA_MAX = 2.5
 DEFAULT_BOUNDARY_WIDTH_FRAC = 0.15
-DEFAULT_COST_BAND_RATIO = 1.05
+DEFAULT_COST_BAND_RATIO = 1.018
+DEFAULT_COST_TAIL_SIGMA_RATIO = 0.015
+DEFAULT_CORRIDOR_FRONTIER_RATIO = 1.05
+DEFAULT_SEED_COST_RATIO = 1.05
 DEFAULT_POF_EXPONENT = 2.0
-DEFAULT_EXPLOIT_REL_SCALE_FLOOR = 5e-6
+DEFAULT_EXPLOIT_REL_SCALE_FLOOR = 1e-8
 DEFAULT_MIN_NORM_SCALE = 1e-3
-DEFAULT_BOUNDARY_MIN_POF = 0.06
-DEFAULT_BOUNDARY_POF_SIGMA = 0.02
+DEFAULT_BOUNDARY_MIN_POF = 0.015
+DEFAULT_BOUNDARY_POF_SIGMA = 0.01
+DEFAULT_BOUNDARY_POF_FLOOR = 0.20
+DEFAULT_EXPLOIT_NORM_CAP = 2.0
+DEFAULT_EXPLORE_NORM_CAP = 1.15
 DEFAULT_FRONTIER_MIN_REF_SAMPLES = 48
 
 
@@ -101,10 +107,11 @@ class AcquisitionGuidance:
     step_age: int = 0
     corridor_floor: float = DEFAULT_CORRIDOR_FLOOR
     cost_band_ratio: float = DEFAULT_COST_BAND_RATIO
-    cost_tail_sigma_ratio: float = 0.05
+    cost_tail_sigma_ratio: float = DEFAULT_COST_TAIL_SIGMA_RATIO
     pof_exponent: float = DEFAULT_POF_EXPONENT
     boundary_min_pof: float = DEFAULT_BOUNDARY_MIN_POF
     boundary_pof_sigma: float = DEFAULT_BOUNDARY_POF_SIGMA
+    boundary_pof_floor: float = DEFAULT_BOUNDARY_POF_FLOOR
 
     def normalized_modes(self, *, has_challenger: bool) -> dict[str, float]:
         raw = {
@@ -456,7 +463,7 @@ def select_frontier_reference_mask(
     ref_namespace: Mapping[str, np.ndarray],
     *,
     best_feasible_cost: float | None,
-    cost_band_ratio: float = DEFAULT_COST_BAND_RATIO,
+    cost_band_ratio: float = DEFAULT_CORRIDOR_FRONTIER_RATIO,
     cost_weights: Mapping[str, float] = DEFAULT_COST_WEIGHTS,
     min_samples: int = DEFAULT_FRONTIER_MIN_REF_SAMPLES,
 ) -> np.ndarray | None:
@@ -490,7 +497,7 @@ def validate_corridor_rule(
     ref_namespace: Mapping[str, np.ndarray],
     *,
     best_feasible_cost: float | None = None,
-    cost_band_ratio: float = DEFAULT_COST_BAND_RATIO,
+    cost_band_ratio: float = DEFAULT_CORRIDOR_FRONTIER_RATIO,
     cost_weights: Mapping[str, float] = DEFAULT_COST_WEIGHTS,
     min_frontier_samples: int = DEFAULT_FRONTIER_MIN_REF_SAMPLES,
 ) -> CorridorRule:
@@ -539,14 +546,18 @@ def validate_corridor_rule(
         min_samples=min_frontier_samples,
     )
     calib_vals = ref_vals[frontier_mask] if frontier_mask is not None else ref_vals
+    global_q25, global_q75 = (float(v) for v in np.quantile(ref_vals, [0.25, 0.75]))
+    global_iqr = global_q75 - global_q25
     q25, q75 = (float(v) for v in np.quantile(calib_vals, [0.25, 0.75]))
     iqr = q75 - q25
-    fallback_span = float(np.std(calib_vals)) or float(np.ptp(calib_vals))
-    if iqr <= 1e-9 and fallback_span <= 1e-9:
-        q25, q75 = (float(v) for v in np.quantile(ref_vals, [0.25, 0.75]))
-        iqr = q75 - q25
-        fallback_span = float(np.std(ref_vals)) or float(np.ptp(ref_vals))
-    scale = max(iqr * 0.5, fallback_span * 0.25, 1e-6)
+    fallback_span = (
+        float(np.std(calib_vals))
+        or float(np.ptp(calib_vals))
+        or float(np.std(ref_vals))
+        or float(np.ptp(ref_vals))
+    )
+    # Threshold tracks the active low-cost frontier while scale keeps a global IQR floor to prevent cliffs.
+    scale = max(iqr * 0.5, global_iqr * 0.35, fallback_span * 0.25, 1e-6)
 
     if "quantile_cutoff" in rule_spec and rule_spec["quantile_cutoff"] is not None:
         q = float(rule_spec["quantile_cutoff"])
@@ -668,6 +679,16 @@ def _robust_normalize(
     return arr / denom, denom
 
 
+def _soft_cap_normalized(values: np.ndarray, *, cap: float) -> np.ndarray:
+    """Keep u <= 1 linear on the batch pool while smoothly bounding u > 1 during polish."""
+    arr = np.asarray(values, dtype=float)
+    if cap <= 1.0:
+        return np.minimum(arr, 1.0)
+    span = float(cap) - 1.0
+    excess = np.maximum(arr - 1.0, 0.0)
+    return np.where(arr <= 1.0, arr, 1.0 + span * np.tanh(excess / span))
+
+
 def _smooth_cost_band(
     costs: np.ndarray,
     best_feasible_cost: float | None,
@@ -690,13 +711,16 @@ def _smooth_pof_gate(
     *,
     min_pof: float = DEFAULT_BOUNDARY_MIN_POF,
     pof_sigma: float = DEFAULT_BOUNDARY_POF_SIGMA,
+    floor: float = DEFAULT_BOUNDARY_POF_FLOOR,
 ) -> np.ndarray:
-    """Suppress boundary/model exploration on deep-infeasible points below ``min_pof``."""
+    """Softly suppress boundary/model exploration on deep-infeasible points below ``min_pof``."""
     if best_feasible_cost is None or not math.isfinite(best_feasible_cost) or min_pof <= 0.0:
         return np.ones(len(joint_pof), dtype=float)
     sigma = max(float(pof_sigma), 1e-4)
+    clamped_floor = min(max(float(floor), 0.0), 1.0)
     shortfall = np.maximum(float(min_pof) - np.asarray(joint_pof, dtype=float), 0.0)
-    return np.exp(-0.5 * (shortfall / sigma) ** 2)
+    decay = np.exp(-0.5 * (shortfall / sigma) ** 2)
+    return clamped_floor + (1.0 - clamped_floor) * decay
 
 
 def score_candidates(
@@ -856,6 +880,7 @@ def score_candidates(
         best_feasible_cost,
         min_pof=guide.boundary_min_pof,
         pof_sigma=guide.boundary_pof_sigma,
+        floor=guide.boundary_pof_floor,
     )
     boundary_raw *= cost_band * pof_gate
     model_raw *= cost_band * pof_gate
@@ -871,6 +896,9 @@ def score_candidates(
     model_norm, s_mod = _robust_normalize(
         model_raw, scales_in.get("model"), min_scale=min_scales["model"]
     )
+    exploit_norm = _soft_cap_normalized(exploit_norm, cap=DEFAULT_EXPLOIT_NORM_CAP)
+    boundary_norm = _soft_cap_normalized(boundary_norm, cap=DEFAULT_EXPLORE_NORM_CAP)
+    model_norm = _soft_cap_normalized(model_norm, cap=DEFAULT_EXPLORE_NORM_CAP)
 
     modes = guide.normalized_modes(has_challenger=has_any_challenger)
     combined_valid = (
@@ -1205,10 +1233,13 @@ def optimize_acquisition(
             def _recombine(sc: AcquisitionScores) -> np.ndarray:
                 if len(sc.valid_indices) == 0:
                     return np.empty(0, dtype=float)
+                exp_n = _soft_cap_normalized(sc.exploit_raw / fixed_scales["exploit"], cap=DEFAULT_EXPLOIT_NORM_CAP)
+                bnd_n = _soft_cap_normalized(sc.boundary_raw / fixed_scales["boundary"], cap=DEFAULT_EXPLORE_NORM_CAP)
+                mod_n = _soft_cap_normalized(sc.model_raw / fixed_scales["model"], cap=DEFAULT_EXPLORE_NORM_CAP)
                 return (
-                    modes["exploit"] * (sc.exploit_raw / fixed_scales["exploit"])
-                    + modes["boundary"] * (sc.boundary_raw / fixed_scales["boundary"])
-                    + modes["model"] * (sc.model_raw / fixed_scales["model"])
+                    modes["exploit"] * exp_n
+                    + modes["boundary"] * bnd_n
+                    + modes["model"] * mod_n
                 )
 
             pool_x = np.vstack([global_unit[global_scores.valid_indices], local_cands[local_scores.valid_indices]])
