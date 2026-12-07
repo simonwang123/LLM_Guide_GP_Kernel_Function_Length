@@ -688,6 +688,7 @@ def _run_bo_guidance_trigger(
     bo_replies_dir: Path | None,
     api: evolution.ApiSettings | None,
     allow_missing_reply_skip: bool,
+    tr_restarted: bool = False,
     constraint_limits: Mapping[str, float] = acq.DEFAULT_CONSTRAINT_LIMITS,
     strict_constraints: frozenset[str] = frozenset(),
     cost_weights: Mapping[str, float] = acq.DEFAULT_COST_WEIGHTS,
@@ -703,6 +704,7 @@ def _run_bo_guidance_trigger(
         costs=costs,
         surrogate_health=surrogate_health,
         new_near_miss=new_near_miss,
+        tr_restarted=tr_restarted,
         last_triggered_count=state.last_triggered_count,
         fallback_locked=state.fallback_locked,
         config=arm.trigger_config,
@@ -730,6 +732,7 @@ def _run_bo_guidance_trigger(
                 [f"Prior fallback reason: {state.last_fallback_reason}"]
                 if state.last_fallback_reason else ()
             ),
+            tr_restarted=tr_restarted,
         )
         bo_guide.render_bo_request(
             guidance_dir, ctx, signature={"arm": arm.name, "sample_count": n}
@@ -956,6 +959,7 @@ def run_pool_replay_arm(
             bo_replies_dir=bo_replies_dir,
             api=api,
             allow_missing_reply_skip=True,
+            tr_restarted=(tr_state.last_event == "restart"),
         )
 
         tr_centers = (
@@ -1376,6 +1380,7 @@ def run_continuous_fem_step(
         bo_replies_dir=bo_replies_dir,
         api=api,
         allow_missing_reply_skip=False,
+        tr_restarted=(tr_state.last_event == "restart"),
         constraint_limits=constraint_limits,
         strict_constraints=strict_constraints,
         cost_weights=cost_weights,

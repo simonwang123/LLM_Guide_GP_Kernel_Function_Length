@@ -175,6 +175,7 @@ def should_trigger_bo_guidance(
     costs: Sequence[float] | np.ndarray,
     surrogate_health: Mapping[str, Mapping[str, Any]] | None = None,
     new_near_miss: bool = False,
+    tr_restarted: bool = False,
     last_triggered_count: int | None = None,
     fallback_locked: bool = False,
     config: BoTriggerConfig = BoTriggerConfig(),
@@ -182,7 +183,8 @@ def should_trigger_bo_guidance(
     """Decide whether Module 2 should query the LLM at the current causal step.
 
     Only evaluates data strictly up to ``sample_count`` and enforces cooldown so LLM
-    guidance acts strategically rather than every iteration.
+    guidance acts strategically rather than every iteration. An SCBO trust-region
+    restart bypasses cooldown so the LLM can immediately propose cross-basin escapes.
     """
     if fallback_locked or config.mode == "off":
         return False, []
@@ -190,10 +192,17 @@ def should_trigger_bo_guidance(
     if config.mode not in valid_modes:
         raise ValueError(f"unsupported trigger mode: {config.mode}")
 
-    if last_triggered_count is not None and (sample_count - int(last_triggered_count)) < config.cooldown:
+    in_cooldown = (
+        last_triggered_count is not None
+        and (sample_count - int(last_triggered_count)) < config.cooldown
+    )
+    escape_trigger = bool(tr_restarted) and config.mode in {"anomaly", "anomaly_or_milestones"}
+    if in_cooldown and not escape_trigger:
         return False, []
 
     reasons: list[str] = []
+    if escape_trigger:
+        reasons.append("tr_restart_basin_escape")
     if config.mode in {"milestones", "anomaly_or_milestones"} and sample_count in set(config.milestones):
         reasons.append(f"milestone:{sample_count}")
 
@@ -395,6 +404,7 @@ def make_bo_context(
     near_miss_notes: Sequence[str] = (),
     current_guidance: acq.AcquisitionGuidance | None = None,
     guidance_history_notes: Sequence[str] = (),
+    tr_restarted: bool = False,
 ) -> dict[str, Any]:
     """Build causal JSON-serializable diagnostic context strictly from prefix observations."""
     x_arr = np.atleast_2d(np.asarray(x_phys, dtype=float))
@@ -507,6 +517,7 @@ def make_bo_context(
         "schema_version": BO_GUIDANCE_SCHEMA_VERSION,
         "sample_count": n,
         "trigger_reasons": list(trigger_reasons),
+        "basin_escape_mode": bool(tr_restarted),
         "constraint_limits": {
             r: {"limit": float(constraint_limits[r]), "direction": "<" if r in strict_constraints else "<="}
             for r in gp.RESPONSES
@@ -569,6 +580,24 @@ def format_bo_diagnostic_brief(context: Mapping[str, Any]) -> str:
         design_parts = [f"{k}={v}" for k, v in traj["best_feasible_design"].items()]
         lines.append("- **Incumbent design**: " + ", ".join(design_parts))
 
+    basin_escape = bool(context.get("basin_escape_mode"))
+    if basin_escape:
+        lines.append("")
+        lines.append("### BASIN ESCAPE MODE ACTIVE (SCBO Trust-Region Restarted)")
+        lines.append(
+            "- **Diagnosis**: Local SCBO trust-region refinement reached its minimum radius without "
+            "improving the incumbent and just restarted. The current structural layout around the "
+            "incumbent is locally exhausted."
+        )
+        lines.append(
+            "- **Action required**: Do **NOT** make small local tweaks around the incumbent or lock "
+            "search into the incumbent's basin. Prefer `corridor_rules: []` with `beta: 0.0` (or at "
+            "most one broad global safety rule), and propose `2–3` **structurally distinct cross-basin "
+            "semantic_seeds** that substantially change layout combinations (e.g., `secondary_top_width`, "
+            "`modulus_zone_height`, `secondary_right_slope_distance`, `downstream_slope`) away from the "
+            "incumbent while remaining below the seed cost ceiling."
+        )
+
     lines.append("")
     lines.append("| Constraint | Overall Violations | Recent Violations | Recent Mean Excess (mm) |")
     lines.append("|---|---:|---:|---:|")
@@ -611,12 +640,20 @@ def format_bo_diagnostic_brief(context: Mapping[str, Any]) -> str:
             f"{frontier['in_band_feasible']}/{frontier['in_band_total']} feasible "
             f"({frontier['in_band_infeasible']} infeasible) | Contrast subset: `{frontier['contrast_basis']}`"
         )
-        lines.append(
-            "- **Calibration & seed guidance**: `corridor_rules` cutoffs are calibrated on the global "
-            "feasible reference domain (avoiding local-basin lock-in); use the frontier table above as "
-            "diagnostic context. For `semantic_seeds`, propose 1–2 physically coherent designs below "
-            f"`{seed_ceil:,.2f}` whenever stagnation or an infeasible streak occurs."
-        )
+        if basin_escape:
+            lines.append(
+                "- **Calibration & seed guidance (Basin Escape Override)**: `corridor_rules` are "
+                "calibrated on the global feasible reference domain; avoid rules that pin search to "
+                "the exhausted incumbent basin above. Propose 2–3 cross-basin `semantic_seeds` with "
+                f"distinct cross-section layouts below `{seed_ceil:,.2f}`."
+            )
+        else:
+            lines.append(
+                "- **Calibration & seed guidance**: `corridor_rules` cutoffs are calibrated on the global "
+                "feasible reference domain (avoiding local-basin lock-in); use the frontier table above as "
+                "diagnostic context. For `semantic_seeds`, propose 1–2 physically coherent designs below "
+                f"`{seed_ceil:,.2f}` whenever stagnation or an infeasible streak occurs."
+            )
         feas_ranges = frontier.get("frontier_feasible_design_ranges") or {}
         if feas_ranges:
             range_str = ", ".join(

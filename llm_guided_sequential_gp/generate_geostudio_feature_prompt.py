@@ -217,21 +217,21 @@ def _response_priority_and_advice(
     if not has_active and (tight_margin or recent_exceed >= 3 or nrmse >= 0.25):
         return (
             "核心瓶颈·零特征",
-            "当前无在役物理特征且为关键瓶颈/高误差响应，建议**用满 2 个名额**，提出 2 条机理互补、平滑无量纲的候选公式。",
+            "当前无在役物理特征且为关键瓶颈/高误差响应，建议**用满 2 个名额**；遵循奥卡姆原则，**至少第 1 条必须是简洁的一阶无量纲基本比值**（直接对齐下方残差 Top 线索，如 `A_i / A_tot`、`u / (u + v)`、`W_sec_mean / B_bot`、`X_c_sec / B_bot`），切忌跳过一阶比值直接构造复杂乘积。",
         )
     if tight_margin or recent_exceed >= 3:
         return (
             "核心瓶颈",
-            "当前紧贴约束红线或近期频发超限，建议提出 **1–2 条**与在役特征低共线的补充/替换候选，重点消除近上限低估。",
+            "当前紧贴约束红线或近期频发超限，建议提出 **1–2 条**与在役特征低共线的补充/替换候选；优先选用单调平滑的一阶无量纲比值，仅当一阶线索已在役或前轮验证无效时再尝试至多两项相乘的简单交互。",
         )
     if has_active and share >= 0.40 and ample_margin and not strong_uncollinear:
         return (
             "健康·余量充裕",
-            "当前已有高占比物理特征且安全余量充裕，若无明显新机制可返回 `[]`，或仅提 1 条低共线优化候选。",
+            "当前已有高占比物理特征且安全余量充裕，若无明显新机制可返回 `[]`，或仅提 1 条低共线一阶比值候选。",
         )
     return (
         "常规关注",
-        "建议结合下方残差相关性与尾部偏移，提出 **1–2 条**物理清晰、低共线的平滑无量纲候选。",
+        "建议结合下方残差相关性与尾部偏移，优先提出 **1–2 条**物理清晰、低共线的**一阶无量纲比值**（如无合适一阶线索，再考虑至多两项乘积的平滑交互）。",
     )
 
 
@@ -648,12 +648,13 @@ def render_prompt(
 
     lines.extend([
         "",
-        "- **合法构造**：使用平滑、无量纲的几何比值或组合 ≥2 个变化量的非线性式；允许 `+ - * / **`（`|幂| <= 3`）及 `sqrt abs log log1p min max`，保证量纲一致（`log`/`log1p` 输入须无量纲）。避免与原始 8D 线性等价（如 `h_drain / H_dam`）或重复 `d_ds_perp = x8`。",
-        f"- **安全分母白名单**：优先使用严格远离零的正量作分母——{safe_denom_str}，或两正量之和（如 `A_sec + A_drain`、`A_mod + A_main`）。其余局部小量/有符号量（如 `A_sec`、`A_mod`、`A_drain`、`A_ds_shell`、`W_sec_mean`、`X_c_sec`、`d_us_min`、`d_ds_perp`、`h_drain`、`x3`–`x8`）禁止单独置于分母或取负幂；为通过 NLPD 校准，长尾比值优先改写为有界比例 `u / (u + v)` 或 `log1p(...)`。",
+        "- **小样本奥卡姆原则（高通过率核心）**：当前仅 30–50 个有限元样本，GP 的 `NLPD` 与 `ΔMAP` 门控极度偏爱**单调、平滑、无长尾的一阶无量纲比值**（如 `A_main / A_tot`、`A_sec / (A_sec + A_drain)`、`W_sec_mean / B_bot`、`X_c_sec / B_bot`）；复杂高阶乘积或嵌套分式极易在稀疏区拉大预测方差导致 `NLPD` 失控被拒。对零特征响应，**第 1 个候选名额必须优先从一阶基本比值中挑选最强残差线索**；仅当一阶方向已在役或前轮已证实无效时，才允许使用至多两项相乘的简单交互，禁止三项连乘或嵌套双小量分式（如 `d_ds_perp / (d_us_min + d_ds_perp)`）。",
+        "- **合法构造**：使用平滑、无量纲的几何比值（优先单比值或两项有界比例）；允许 `+ - * / **`（`|幂| <= 3`）及 `sqrt abs log log1p min max`，保证量纲一致（`log`/`log1p` 输入须无量纲）。避免与原始 8D 线性等价（如 `h_drain / H_dam`）或重复 `d_ds_perp = x8`。",
+        f"- **安全分母白名单**：优先使用严格远离零的正量作分母——{safe_denom_str}，或两正量之和（如 `A_sec + A_drain`、`A_mod + A_main`、`A_sec + A_main`）。其余局部小量/有符号量（如 `A_sec`、`A_mod`、`A_drain`、`A_ds_shell`、`W_sec_mean`、`X_c_sec`、`d_us_min`、`d_ds_perp`、`h_drain`、`x3`–`x8`）禁止单独置于分母或取负幂；为通过 NLPD 校准，长尾比值优先改写为有界比例 `u / (u + v)` 或 `log1p(...)`。",
         "",
         "## 6. 输出格式",
         "",
-        "仅返回合法 JSON，完整包含下方 3 个响应键。每个响应给出 **0–2 个**候选（核心瓶颈/零特征响应鼓励给满 2 个互补候选）；每个对象仅含 `name`（唯一英文 `snake_case`）、`expression`、`physical_rationale`（说明支撑线索、物理机制及拟新增或替换的目标）。以下为格式示例：",
+        "仅返回合法 JSON，完整包含下方 3 个响应键。每个响应给出 **0–2 个**候选（核心瓶颈/零特征响应鼓励给满 2 个，且优先简洁一阶无量纲比值）；每个对象仅含 `name`（唯一英文 `snake_case`）、`expression`、`physical_rationale`（说明支撑线索、物理机制及拟新增或替换的目标）。以下为格式示例：",
         "",
         "```json",
         "{",
@@ -661,15 +662,15 @@ def render_prompt(
         "    {",
         '      "name": "main_rockfill_area_fraction",',
         '      "expression": "A_main / A_tot",',
-        '      "physical_rationale": "留簇残差与 A_main/A_tot 显著负相关且低估尾部 A_main 明显偏小；主堆石骨架占比降低整体压缩性，拟作为新增特征改善近上限低估。"',
+        '      "physical_rationale": "留簇残差与 A_main/A_tot 显著负相关且低估尾部 A_main 明显偏小；主堆石骨架占比降低整体压缩性，一阶有界比值平滑稳健，拟作为新增特征改善近上限低估。"',
         "    }",
         "  ],",
         '  "dam_max_settlement_m": [],',
         '  "dam_max_horizontal_displacement_m": [',
         "    {",
-        '      "name": "soft_zone_width_area_coupling",',
-        '      "expression": "(A_sec / A_tot) * (W_sec_mean / B_bot)",',
-        '      "physical_rationale": "留簇残差同时与软区面积比和宽度比强正相关，主-次堆石界面水平推挤随软区宽大化非线性放大；有界乘积平滑无长尾，拟新增以改善 C3 近上限低估与 NLPD。"',
+        '      "name": "soft_to_main_rockfill_share",',
+        '      "expression": "A_sec / (A_sec + A_main)",',
+        '      "physical_rationale": "留簇残差与软区相对主堆石占比显著正相关；软弱区相对抗剪骨架比例增大直接放大水平位移，有界一阶比值无长尾畸变，拟新增以改善 C3 近上限低估与 NLPD。"',
         "    }",
         "  ]",
         "}",

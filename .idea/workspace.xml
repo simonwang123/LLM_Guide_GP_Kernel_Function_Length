@@ -10,10 +10,10 @@
     <option name="selectedModelId" value="auto" />
   </component>
   <component name="ChangeListManager">
-    <list default="true" id="03cc5731-443d-4c81-9cf3-31d9856830d6" name="更改" comment="上一个版本的代码中，没有把“防坍缩”和“前沿引导”这两个好想法真正做成正向增益，并且提示词也过于苛刻，扼杀大模型创造性。本版本对上述问题进行修改">
+    <list default="true" id="03cc5731-443d-4c81-9cf3-31d9856830d6" name="更改" comment="上一个版本实验效果非常差，所以我尽可能去除了多余的超参数，让方法变得简洁">
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/generate_geostudio_feature_prompt.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/generate_geostudio_feature_prompt.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/run_llm_guided_bo.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/run_llm_guided_bo.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_acquisition.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_acquisition.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_bo_guidance.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_bo_guidance.py" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
@@ -59,21 +59,21 @@
     <decayedCancelled>
       <entry key="MS100" value="1.0" />
       <entry key="MS500" value="1.0" />
-      <entry key="S2" value="1.0" />
-      <entry key="S5" value="1.0" />
-      <entry key="S10" value="1.0" />
-      <entry key="S30" value="1.0" />
-      <entry key="S60" value="1.0000000000000022" />
-      <entry key="M2" value="1.0000000465449537" />
-      <entry key="M5" value="1.0011672101100626" />
-      <entry key="M10" value="1.03416445682376" />
-      <entry key="M15" value="1.1052890030612805" />
-      <entry key="M30" value="1.324482669893602" />
-      <entry key="H1" value="1.5696338033281187" />
-      <entry key="H2" value="1.754743241861945" />
-      <entry key="H4" value="1.8744979469939804" />
-      <entry key="D1" value="7.721832551297024" />
-      <entry key="W1" value="112.96122247430706" />
+      <entry key="S2" value="1.0000029161573554" />
+      <entry key="S5" value="1.0061083565869422" />
+      <entry key="S10" value="1.078155976015543" />
+      <entry key="S30" value="1.427550478661208" />
+      <entry key="S60" value="1.6538734423886705" />
+      <entry key="M2" value="1.8086244513107976" />
+      <entry key="M5" value="1.9196135399768723" />
+      <entry key="M10" value="1.99114906881098" />
+      <entry key="M15" value="2.074423327430063" />
+      <entry key="M30" value="2.30585834918812" />
+      <entry key="H1" value="2.5585589664185804" />
+      <entry key="H2" value="2.748541828580657" />
+      <entry key="H4" value="2.8711826969611525" />
+      <entry key="D1" value="8.719554724401863" />
+      <entry key="W1" value="113.9564616013608" />
     </decayedCancelled>
     <decayedSelected>
       <entry key="MS100" value="0.0" />
@@ -95,23 +95,23 @@
       <entry key="W1" value="0.0" />
     </decayedSelected>
     <decayedShown>
-      <entry key="MS100" value="0.8705505632961241" />
-      <entry key="MS500" value="0.9726549474122855" />
-      <entry key="S2" value="0.9930924954370359" />
-      <entry key="S5" value="0.9972312513520695" />
-      <entry key="S10" value="0.9986146661010289" />
-      <entry key="S30" value="0.9995380086305193" />
-      <entry key="S60" value="0.999768977629594" />
-      <entry key="M2" value="0.9998845285718297" />
-      <entry key="M5" value="1.0011198396113645" />
-      <entry key="M10" value="1.0341243455694409" />
-      <entry key="M15" value="1.1052386560266516" />
-      <entry key="M30" value="1.3244211182896857" />
-      <entry key="H1" value="1.5695826833492377" />
-      <entry key="H2" value="1.7547100009573937" />
-      <entry key="H4" value="1.874478943006731" />
-      <entry key="D1" value="7.721825771895732" />
-      <entry key="W1" value="112.96121702367333" />
+      <entry key="MS100" value="0.9526379980439373" />
+      <entry key="MS500" value="0.9903428719330246" />
+      <entry key="S2" value="0.9975798212784395" />
+      <entry key="S5" value="1.0051215087218044" />
+      <entry key="S10" value="1.0775626185581224" />
+      <entry key="S30" value="1.4271912327662122" />
+      <entry key="S60" value="1.6536415190946592" />
+      <entry key="M2" value="1.8084906078894054" />
+      <entry key="M5" value="1.9195538549088218" />
+      <entry key="M10" value="1.991102539273401" />
+      <entry key="M15" value="2.074368995228045" />
+      <entry key="M30" value="2.3057949675283487" />
+      <entry key="H1" value="2.558506859340736" />
+      <entry key="H2" value="2.748508031259451" />
+      <entry key="H4" value="2.871163389637997" />
+      <entry key="D1" value="8.719547890842637" />
+      <entry key="W1" value="113.95645614293424" />
     </decayedShown>
   </component>
   <component name="ProjectColorInfo">{
@@ -213,7 +213,7 @@
       <workItem from="1795610230197" duration="35346000" />
       <workItem from="1796118762489" duration="38094000" />
       <workItem from="1796471359917" duration="520000" />
-      <workItem from="1796472728841" duration="12268000" />
+      <workItem from="1796472728841" duration="15782000" />
     </task>
     <task id="LOCAL-00001" summary="LLM引导高斯过程建模，具体是通过改变核函数长度尺度先验来引导GP代理模型构建">
       <option name="closed" value="true" />
@@ -359,7 +359,15 @@
       <option name="project" value="LOCAL" />
       <updated>1796461467259</updated>
     </task>
-    <option name="localTasksCounter" value="19" />
+    <task id="LOCAL-00019" summary="上一个版本实验效果非常差，所以我尽可能去除了多余的超参数，让方法变得简洁">
+      <option name="closed" value="true" />
+      <created>1796635536234</created>
+      <option name="number" value="00019" />
+      <option name="presentableId" value="LOCAL-00019" />
+      <option name="project" value="LOCAL" />
+      <updated>1796635536234</updated>
+    </task>
+    <option name="localTasksCounter" value="20" />
     <servers />
   </component>
   <component name="TypeScriptGeneratedFilesManager">
@@ -405,7 +413,8 @@
     <MESSAGE value="序贯阶段的提示词进行改善" />
     <MESSAGE value="将新版提示词接入序贯优化程序入口。并修复后期 exploit 归一化分母坍缩，并给边界探索加可行概率下限，同时修复让 corridor_rules 和 semantic_seeds 基于“当前低成本前沿”而非全局均匀分布" />
     <MESSAGE value="上一个版本的代码中，没有把“防坍缩”和“前沿引导”这两个好想法真正做成正向增益，并且提示词也过于苛刻，扼杀大模型创造性。本版本对上述问题进行修改" />
-    <option name="LAST_COMMIT_MESSAGE" value="上一个版本的代码中，没有把“防坍缩”和“前沿引导”这两个好想法真正做成正向增益，并且提示词也过于苛刻，扼杀大模型创造性。本版本对上述问题进行修改" />
+    <MESSAGE value="上一个版本实验效果非常差，所以我尽可能去除了多余的超参数，让方法变得简洁" />
+    <option name="LAST_COMMIT_MESSAGE" value="上一个版本实验效果非常差，所以我尽可能去除了多余的超参数，让方法变得简洁" />
   </component>
   <component name="com.intellij.coverage.CoverageDataManagerImpl">
     <SUITE FILE_PATH="coverage/LLM_Guide_GP$test11111.coverage" NAME="test11111 覆盖结果" MODIFIED="1796463267221" SOURCE_PROVIDER="com.intellij.coverage.DefaultCoverageFileProvider" RUNNER="coverage.py" COVERAGE_BY_TEST_ENABLED="false" COVERAGE_TRACING_ENABLED="false" WORKING_DIRECTORY="$PROJECT_DIR$" />
