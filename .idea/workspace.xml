@@ -10,9 +10,8 @@
     <option name="selectedModelId" value="auto" />
   </component>
   <component name="ChangeListManager">
-    <list default="true" id="03cc5731-443d-4c81-9cf3-31d9856830d6" name="更改" comment="将新版提示词接入序贯优化程序入口。并修复后期 exploit 归一化分母坍缩，并给边界探索加可行概率下限，同时修复让 corridor_rules 和 semantic_seeds 基于“当前低成本前沿”而非全局均匀分布">
+    <list default="true" id="03cc5731-443d-4c81-9cf3-31d9856830d6" name="更改" comment="上一个版本的代码中，没有把“防坍缩”和“前沿引导”这两个好想法真正做成正向增益，并且提示词也过于苛刻，扼杀大模型创造性。本版本对上述问题进行修改">
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/generate_geostudio_feature_prompt.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/generate_geostudio_feature_prompt.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/run_llm_guided_bo.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/run_llm_guided_bo.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_acquisition.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_acquisition.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_bo_guidance.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_bo_guidance.py" afterDir="false" />
@@ -28,7 +27,7 @@
     </persistenceIdMap>
   </component>
   <component name="EmbeddingIndexingInfo">
-    <option name="cachedIndexableFilesCount" value="670" />
+    <option name="cachedIndexableFilesCount" value="677" />
   </component>
   <component name="FileTemplateManagerImpl">
     <option name="RECENT_TEMPLATES">
@@ -59,22 +58,22 @@
   <component name="NextEditCompletionFeaturesState">
     <decayedCancelled>
       <entry key="MS100" value="1.0" />
-      <entry key="MS500" value="1.0000000128113702" />
-      <entry key="S2" value="1.0108224705086173" />
-      <entry key="S5" value="1.2154343467867834" />
-      <entry key="S10" value="1.812702606935979" />
-      <entry key="S30" value="3.549516645453658" />
-      <entry key="S60" value="4.539033327944177" />
-      <entry key="M2" value="5.1973323541494185" />
-      <entry key="M5" value="5.659563358457687" />
-      <entry key="M10" value="5.839463727842192" />
-      <entry key="M15" value="6.02163164530537" />
-      <entry key="M30" value="7.541917271426565" />
-      <entry key="H1" value="11.5834824303432" />
-      <entry key="H2" value="16.561376969721003" />
-      <entry key="H4" value="20.54719395158562" />
-      <entry key="D1" value="32.9541512711228" />
-      <entry key="W1" value="148.99482131423906" />
+      <entry key="MS500" value="1.0" />
+      <entry key="S2" value="1.0" />
+      <entry key="S5" value="1.0" />
+      <entry key="S10" value="1.0" />
+      <entry key="S30" value="1.0" />
+      <entry key="S60" value="1.0000000000000022" />
+      <entry key="M2" value="1.0000000465449537" />
+      <entry key="M5" value="1.0011672101100626" />
+      <entry key="M10" value="1.03416445682376" />
+      <entry key="M15" value="1.1052890030612805" />
+      <entry key="M30" value="1.324482669893602" />
+      <entry key="H1" value="1.5696338033281187" />
+      <entry key="H2" value="1.754743241861945" />
+      <entry key="H4" value="1.8744979469939804" />
+      <entry key="D1" value="7.721832551297024" />
+      <entry key="W1" value="112.96122247430706" />
     </decayedCancelled>
     <decayedSelected>
       <entry key="MS100" value="0.0" />
@@ -96,23 +95,23 @@
       <entry key="W1" value="0.0" />
     </decayedSelected>
     <decayedShown>
-      <entry key="MS100" value="0.9659363289248456" />
-      <entry key="MS500" value="0.9930925081422861" />
-      <entry key="S2" value="1.009068445809945" />
-      <entry key="S5" value="1.21451240825746" />
-      <entry key="S10" value="1.8116001833181954" />
-      <entry key="S30" value="3.5480304133674525" />
-      <entry key="S60" value="4.5378879092069955" />
-      <entry key="M2" value="5.19661557188927" />
-      <entry key="M5" value="5.659234610179218" />
-      <entry key="M10" value="5.839290605520887" />
-      <entry key="M15" value="6.021505555526102" />
-      <entry key="M30" value="7.541790022436465" />
-      <entry key="H1" value="11.583323960466057" />
-      <entry key="H2" value="16.56123689727206" />
-      <entry key="H4" value="20.54709918138846" />
-      <entry key="D1" value="32.954128522063" />
-      <entry key="W1" value="148.9948151494972" />
+      <entry key="MS100" value="0.8705505632961241" />
+      <entry key="MS500" value="0.9726549474122855" />
+      <entry key="S2" value="0.9930924954370359" />
+      <entry key="S5" value="0.9972312513520695" />
+      <entry key="S10" value="0.9986146661010289" />
+      <entry key="S30" value="0.9995380086305193" />
+      <entry key="S60" value="0.999768977629594" />
+      <entry key="M2" value="0.9998845285718297" />
+      <entry key="M5" value="1.0011198396113645" />
+      <entry key="M10" value="1.0341243455694409" />
+      <entry key="M15" value="1.1052386560266516" />
+      <entry key="M30" value="1.3244211182896857" />
+      <entry key="H1" value="1.5695826833492377" />
+      <entry key="H2" value="1.7547100009573937" />
+      <entry key="H4" value="1.874478943006731" />
+      <entry key="D1" value="7.721825771895732" />
+      <entry key="W1" value="112.96121702367333" />
     </decayedShown>
   </component>
   <component name="ProjectColorInfo">{
@@ -142,6 +141,7 @@
   <component name="PropertiesComponent">{
   &quot;keyToString&quot;: {
     &quot;ModuleVcsDetector.initialDetectionPerformed&quot;: &quot;true&quot;,
+    &quot;Python.test11111.executor&quot;: &quot;Run&quot;,
     &quot;RunOnceActivity.MCP Project settings loaded&quot;: &quot;true&quot;,
     &quot;RunOnceActivity.ShowReadmeOnStart&quot;: &quot;true&quot;,
     &quot;RunOnceActivity.TerminalTabsStorage.copyFrom.TerminalArrangementManager.252&quot;: &quot;true&quot;,
@@ -162,6 +162,38 @@
     &quot;vue.rearranger.settings.migration&quot;: &quot;true&quot;
   }
 }</component>
+  <component name="RunManager">
+    <configuration name="test11111" type="PythonConfigurationType" factoryName="Python" temporary="true" nameIsGenerated="true">
+      <module name="llm-guide-gp" />
+      <option name="ENV_FILES" value="" />
+      <option name="INTERPRETER_OPTIONS" value="" />
+      <option name="PARENT_ENVS" value="true" />
+      <envs>
+        <env name="PYTHONUNBUFFERED" value="1" />
+      </envs>
+      <option name="SDK_HOME" value="" />
+      <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$" />
+      <option name="IS_MODULE_SDK" value="true" />
+      <option name="ADD_CONTENT_ROOTS" value="true" />
+      <option name="ADD_SOURCE_ROOTS" value="true" />
+      <option name="DEBUG_JUST_MY_CODE" value="false" />
+      <EXTENSION ID="PythonCoverageRunConfigurationExtension" runner="coverage.py" />
+      <option name="RUN_TOOL" value="" />
+      <option name="SCRIPT_NAME" value="$PROJECT_DIR$/test11111.py" />
+      <option name="PARAMETERS" value="" />
+      <option name="SHOW_COMMAND_LINE" value="false" />
+      <option name="EMULATE_TERMINAL" value="false" />
+      <option name="MODULE_MODE" value="false" />
+      <option name="REDIRECT_INPUT" value="false" />
+      <option name="INPUT_FILE" value="" />
+      <method v="2" />
+    </configuration>
+    <recent_temporary>
+      <list>
+        <item itemvalue="Python.test11111" />
+      </list>
+    </recent_temporary>
+  </component>
   <component name="SharedIndexes">
     <attachedChunks>
       <set>
@@ -179,7 +211,9 @@
       <workItem from="1795159503504" duration="37039000" />
       <workItem from="1795609003697" duration="1093000" />
       <workItem from="1795610230197" duration="35346000" />
-      <workItem from="1796118762489" duration="34292000" />
+      <workItem from="1796118762489" duration="38094000" />
+      <workItem from="1796471359917" duration="520000" />
+      <workItem from="1796472728841" duration="12268000" />
     </task>
     <task id="LOCAL-00001" summary="LLM引导高斯过程建模，具体是通过改变核函数长度尺度先验来引导GP代理模型构建">
       <option name="closed" value="true" />
@@ -317,7 +351,15 @@
       <option name="project" value="LOCAL" />
       <updated>1796270612911</updated>
     </task>
-    <option name="localTasksCounter" value="18" />
+    <task id="LOCAL-00018" summary="上一个版本的代码中，没有把“防坍缩”和“前沿引导”这两个好想法真正做成正向增益，并且提示词也过于苛刻，扼杀大模型创造性。本版本对上述问题进行修改">
+      <option name="closed" value="true" />
+      <created>1796461467259</created>
+      <option name="number" value="00018" />
+      <option name="presentableId" value="LOCAL-00018" />
+      <option name="project" value="LOCAL" />
+      <updated>1796461467259</updated>
+    </task>
+    <option name="localTasksCounter" value="19" />
     <servers />
   </component>
   <component name="TypeScriptGeneratedFilesManager">
@@ -362,6 +404,10 @@
     <MESSAGE value="针对采集阶段对LLM提出的走廊进行修改，确保LLM在采集阶段提出的建议被调用" />
     <MESSAGE value="序贯阶段的提示词进行改善" />
     <MESSAGE value="将新版提示词接入序贯优化程序入口。并修复后期 exploit 归一化分母坍缩，并给边界探索加可行概率下限，同时修复让 corridor_rules 和 semantic_seeds 基于“当前低成本前沿”而非全局均匀分布" />
-    <option name="LAST_COMMIT_MESSAGE" value="将新版提示词接入序贯优化程序入口。并修复后期 exploit 归一化分母坍缩，并给边界探索加可行概率下限，同时修复让 corridor_rules 和 semantic_seeds 基于“当前低成本前沿”而非全局均匀分布" />
+    <MESSAGE value="上一个版本的代码中，没有把“防坍缩”和“前沿引导”这两个好想法真正做成正向增益，并且提示词也过于苛刻，扼杀大模型创造性。本版本对上述问题进行修改" />
+    <option name="LAST_COMMIT_MESSAGE" value="上一个版本的代码中，没有把“防坍缩”和“前沿引导”这两个好想法真正做成正向增益，并且提示词也过于苛刻，扼杀大模型创造性。本版本对上述问题进行修改" />
+  </component>
+  <component name="com.intellij.coverage.CoverageDataManagerImpl">
+    <SUITE FILE_PATH="coverage/LLM_Guide_GP$test11111.coverage" NAME="test11111 覆盖结果" MODIFIED="1796463267221" SOURCE_PROVIDER="com.intellij.coverage.DefaultCoverageFileProvider" RUNNER="coverage.py" COVERAGE_BY_TEST_ENABLED="false" COVERAGE_TRACING_ENABLED="false" WORKING_DIRECTORY="$PROJECT_DIR$" />
   </component>
 </project>

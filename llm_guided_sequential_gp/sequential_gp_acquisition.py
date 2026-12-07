@@ -59,19 +59,10 @@ STD_EPS = 1e-12
 DEFAULT_CORRIDOR_FLOOR = 0.10
 DEFAULT_KAPPA_MAX = 2.5
 DEFAULT_BOUNDARY_WIDTH_FRAC = 0.15
-DEFAULT_COST_BAND_RATIO = 1.018
+DEFAULT_COST_BAND_RATIO = 1.025
 DEFAULT_COST_TAIL_SIGMA_RATIO = 0.015
-DEFAULT_CORRIDOR_FRONTIER_RATIO = 1.05
-DEFAULT_SEED_COST_RATIO = 1.05
 DEFAULT_POF_EXPONENT = 2.0
-DEFAULT_EXPLOIT_REL_SCALE_FLOOR = 1e-8
-DEFAULT_MIN_NORM_SCALE = 1e-3
-DEFAULT_BOUNDARY_MIN_POF = 0.015
-DEFAULT_BOUNDARY_POF_SIGMA = 0.01
-DEFAULT_BOUNDARY_POF_FLOOR = 0.20
-DEFAULT_EXPLOIT_NORM_CAP = 2.0
-DEFAULT_EXPLORE_NORM_CAP = 1.15
-DEFAULT_FRONTIER_MIN_REF_SAMPLES = 48
+DEFAULT_EXPLOIT_POF_REF = 0.05
 
 
 @dataclass(frozen=True)
@@ -109,9 +100,6 @@ class AcquisitionGuidance:
     cost_band_ratio: float = DEFAULT_COST_BAND_RATIO
     cost_tail_sigma_ratio: float = DEFAULT_COST_TAIL_SIGMA_RATIO
     pof_exponent: float = DEFAULT_POF_EXPONENT
-    boundary_min_pof: float = DEFAULT_BOUNDARY_MIN_POF
-    boundary_pof_sigma: float = DEFAULT_BOUNDARY_POF_SIGMA
-    boundary_pof_floor: float = DEFAULT_BOUNDARY_POF_FLOOR
 
     def normalized_modes(self, *, has_challenger: bool) -> dict[str, float]:
         raw = {
@@ -175,6 +163,7 @@ class AcquisitionScores:
     cost_improvement: np.ndarray
     cost_band_weight: np.ndarray
     boundary_focus: dict[str, np.ndarray]
+    exploit_base: np.ndarray
     exploit_raw: np.ndarray
     boundary_raw: np.ndarray
     model_raw: np.ndarray
@@ -459,47 +448,10 @@ def calibrate_constraint_kappas(
     return kappas
 
 
-def select_frontier_reference_mask(
-    ref_namespace: Mapping[str, np.ndarray],
-    *,
-    best_feasible_cost: float | None,
-    cost_band_ratio: float = DEFAULT_CORRIDOR_FRONTIER_RATIO,
-    cost_weights: Mapping[str, float] = DEFAULT_COST_WEIGHTS,
-    min_samples: int = DEFAULT_FRONTIER_MIN_REF_SAMPLES,
-) -> np.ndarray | None:
-    """Select the active low-cost frontier subset inside ``ref_namespace`` for corridor calibration."""
-    if (
-        best_feasible_cost is None
-        or not math.isfinite(best_feasible_cost)
-        or best_feasible_cost <= 0.0
-        or not ref_namespace
-    ):
-        return None
-    if not all(area in ref_namespace for area in cost_weights):
-        return None
-    ref_costs = analytic_cost_per_m(ref_namespace, weights=cost_weights)
-    n = len(ref_costs)
-    if n == 0:
-        return None
-    band_mask = ref_costs <= float(cost_band_ratio) * float(best_feasible_cost)
-    if int(np.sum(band_mask)) >= min(min_samples, n):
-        return band_mask
-    take = min(max(1, int(min_samples)), n)
-    cheapest_idx = np.argpartition(ref_costs, take - 1)[:take]
-    mask = np.zeros(n, dtype=bool)
-    mask[cheapest_idx] = True
-    return mask
-
-
 def validate_corridor_rule(
     rule_spec: Mapping[str, object],
     train_namespace: Mapping[str, np.ndarray],
     ref_namespace: Mapping[str, np.ndarray],
-    *,
-    best_feasible_cost: float | None = None,
-    cost_band_ratio: float = DEFAULT_CORRIDOR_FRONTIER_RATIO,
-    cost_weights: Mapping[str, float] = DEFAULT_COST_WEIGHTS,
-    min_frontier_samples: int = DEFAULT_FRONTIER_MIN_REF_SAMPLES,
 ) -> CorridorRule:
     """Validate an LLM-proposed physical safety-corridor rule using DC-GPL AST checks."""
     name = str(rule_spec["name"]).strip()
@@ -538,32 +490,16 @@ def validate_corridor_rule(
                 f"corridor rule skewness too high on feasible reference (skew={skew:.2f})"
             )
 
-    frontier_mask = select_frontier_reference_mask(
-        ref_namespace,
-        best_feasible_cost=best_feasible_cost,
-        cost_band_ratio=cost_band_ratio,
-        cost_weights=cost_weights,
-        min_samples=min_frontier_samples,
-    )
-    calib_vals = ref_vals[frontier_mask] if frontier_mask is not None else ref_vals
-    global_q25, global_q75 = (float(v) for v in np.quantile(ref_vals, [0.25, 0.75]))
-    global_iqr = global_q75 - global_q25
-    q25, q75 = (float(v) for v in np.quantile(calib_vals, [0.25, 0.75]))
+    q25, q75 = (float(v) for v in np.quantile(ref_vals, [0.25, 0.75]))
     iqr = q75 - q25
-    fallback_span = (
-        float(np.std(calib_vals))
-        or float(np.ptp(calib_vals))
-        or float(np.std(ref_vals))
-        or float(np.ptp(ref_vals))
-    )
-    # Threshold tracks the active low-cost frontier while scale keeps a global IQR floor to prevent cliffs.
-    scale = max(iqr * 0.5, global_iqr * 0.35, fallback_span * 0.25, 1e-6)
+    fallback_span = float(np.std(ref_vals)) or float(np.ptp(ref_vals))
+    scale = max(iqr * 0.5, fallback_span * 0.25, 1e-6)
 
     if "quantile_cutoff" in rule_spec and rule_spec["quantile_cutoff"] is not None:
         q = float(rule_spec["quantile_cutoff"])
         if not 0.01 <= q <= 0.99:
             raise ValueError("quantile_cutoff must lie in [0.01, 0.99]")
-        threshold = float(np.quantile(calib_vals, q))
+        threshold = float(np.quantile(ref_vals, q))
     elif "threshold" in rule_spec and rule_spec["threshold"] is not None:
         threshold = float(rule_spec["threshold"])
         if not math.isfinite(threshold):
@@ -645,48 +581,53 @@ def _active_feature_names_for_fitted(fitted: tuple, formulas: Sequence[dict]) ->
     return [f["name"] for f in formulas]
 
 
-def _component_min_scales(best_feasible_cost: float | None) -> dict[str, float]:
-    """Return strictly positive scale floors preventing vanishing batch peaks from blowing up polish."""
-    if best_feasible_cost is not None and math.isfinite(best_feasible_cost) and best_feasible_cost > 0.0:
-        exp_floor = max(DEFAULT_EXPLOIT_REL_SCALE_FLOOR * float(best_feasible_cost), DEFAULT_MIN_NORM_SCALE)
-    else:
-        exp_floor = DEFAULT_MIN_NORM_SCALE
-    return {
-        "exploit": exp_floor,
-        "boundary": DEFAULT_MIN_NORM_SCALE,
-        "model": DEFAULT_MIN_NORM_SCALE,
-    }
-
-
 def _robust_normalize(
     values: np.ndarray,
     fixed_scale: float | None = None,
-    *,
-    min_scale: float = STD_EPS,
 ) -> tuple[np.ndarray, float]:
-    """Scale nonnegative scores into a comparable ~[0, 1] range with a safe denominator floor."""
+    """Scale nonnegative scores into a comparable ~[0, 1] range."""
     arr = np.asarray(values, dtype=float)
-    floor = max(float(min_scale), STD_EPS)
     if len(arr) == 0:
-        return arr, max(floor, 1.0) if fixed_scale is None else max(float(fixed_scale), floor)
+        return arr, 1.0 if fixed_scale is None else max(float(fixed_scale), STD_EPS)
     if fixed_scale is not None:
-        denom = max(float(fixed_scale), floor) if float(fixed_scale) > 0.0 else max(floor, 1.0)
+        denom = float(fixed_scale) if float(fixed_scale) > STD_EPS else 1.0
         return arr / denom, denom
     peak = float(np.max(arr))
     if not math.isfinite(peak) or peak <= STD_EPS:
-        return np.zeros_like(arr), max(floor, 1.0)
-    denom = max(peak, floor)
-    return arr / denom, denom
+        return np.zeros_like(arr), 1.0
+    return arr / peak, peak
 
 
-def _soft_cap_normalized(values: np.ndarray, *, cap: float) -> np.ndarray:
-    """Keep u <= 1 linear on the batch pool while smoothly bounding u > 1 during polish."""
-    arr = np.asarray(values, dtype=float)
-    if cap <= 1.0:
-        return np.minimum(arr, 1.0)
-    span = float(cap) - 1.0
-    excess = np.maximum(arr - 1.0, 0.0)
-    return np.where(arr <= 1.0, arr, 1.0 + span * np.tanh(excess / span))
+def _compute_exploit_confidence(
+    costs: np.ndarray,
+    joint_pof: np.ndarray,
+    best_feasible_cost: float | None,
+    *,
+    pof_ref: float = DEFAULT_EXPLOIT_POF_REF,
+) -> float:
+    """Scale exploit weight smoothly by the highest feasibility probability among cheaper candidates."""
+    if best_feasible_cost is None or not math.isfinite(best_feasible_cost):
+        return 1.0
+    if len(costs) == 0 or pof_ref <= 0.0:
+        return 0.0
+    cheaper = np.asarray(costs, dtype=float) < float(best_feasible_cost)
+    if not np.any(cheaper):
+        return 0.0
+    p_max_cheap = float(np.max(np.asarray(joint_pof, dtype=float)[cheaper]))
+    if not math.isfinite(p_max_cheap) or p_max_cheap <= 0.0:
+        return 0.0
+    return float(np.clip(p_max_cheap / float(pof_ref), 0.0, 1.0))
+
+
+def _apply_exploit_confidence(modes: Mapping[str, float], confidence: float) -> dict[str, float]:
+    """Shift unconfident exploit weight into boundary exploration to recover feasibility."""
+    eff = {k: float(v) for k, v in modes.items()}
+    conf = float(np.clip(confidence, 0.0, 1.0))
+    if conf < 1.0:
+        shifted = eff["exploit"] * (1.0 - conf)
+        eff["exploit"] -= shifted
+        eff["boundary"] += shifted
+    return eff
 
 
 def _smooth_cost_band(
@@ -705,24 +646,6 @@ def _smooth_cost_band(
     return np.exp(-0.5 * (excess / sigma) ** 2)
 
 
-def _smooth_pof_gate(
-    joint_pof: np.ndarray,
-    best_feasible_cost: float | None,
-    *,
-    min_pof: float = DEFAULT_BOUNDARY_MIN_POF,
-    pof_sigma: float = DEFAULT_BOUNDARY_POF_SIGMA,
-    floor: float = DEFAULT_BOUNDARY_POF_FLOOR,
-) -> np.ndarray:
-    """Softly suppress boundary/model exploration on deep-infeasible points below ``min_pof``."""
-    if best_feasible_cost is None or not math.isfinite(best_feasible_cost) or min_pof <= 0.0:
-        return np.ones(len(joint_pof), dtype=float)
-    sigma = max(float(pof_sigma), 1e-4)
-    clamped_floor = min(max(float(floor), 0.0), 1.0)
-    shortfall = np.maximum(float(min_pof) - np.asarray(joint_pof, dtype=float), 0.0)
-    decay = np.exp(-0.5 * (shortfall / sigma) ** 2)
-    return clamped_floor + (1.0 - clamped_floor) * decay
-
-
 def score_candidates(
     x_unit: np.ndarray,
     surrogates: Mapping[str, SurrogateSpec],
@@ -737,6 +660,7 @@ def score_candidates(
     precomputed_namespace: Mapping[str, np.ndarray] | None = None,
     precomputed_cost: np.ndarray | None = None,
     fixed_scales: Mapping[str, float] | None = None,
+    exploit_confidence: float | None = None,
 ) -> AcquisitionScores:
     """Evaluate Module 1 + Module 2 interface + Module 3 scores on a candidate batch."""
     x_arr = np.atleast_2d(np.asarray(x_unit, dtype=float))
@@ -774,6 +698,7 @@ def score_candidates(
             cost_improvement=empty,
             cost_band_weight=empty,
             boundary_focus={r: empty for r in gp.RESPONSES},
+            exploit_base=empty,
             exploit_raw=empty,
             boundary_raw=empty,
             model_raw=empty,
@@ -838,10 +763,6 @@ def score_candidates(
         b_focus = np.exp(-0.5 * ((mu - limit) ** 2) / (cal_sd**2 + delta_b**2))
         boundary_focus[response] = b_focus
 
-        gamma_k = focus_weights[response]
-        res_scale = max(float(spec.boundary_width), STD_EPS)
-        boundary_raw += gamma_k * b_focus * (res_sd / res_scale)
-
         if spec.challenger_fitted is not None:
             has_any_challenger = True
             cand_names = _active_feature_names_for_fitted(spec.challenger_fitted, spec.challenger_formulas)
@@ -849,11 +770,28 @@ def score_candidates(
                 x_valid, namespace, spec.challenger_formulas, scaling=scaling, train_active_names=cand_names
             )
             cand_pred = predict_decomposed(spec.challenger_fitted, x_cand)
-            mu_cand = cand_pred["mean"]
-            challenger_means[response] = mu_cand
-            model_raw += gamma_k * b_focus * (np.abs(mu_cand - mu) / res_scale)
+            challenger_means[response] = cand_pred["mean"]
         else:
             challenger_means[response] = None
+
+    has_feasible_incumbent = best_feasible_cost is not None and math.isfinite(best_feasible_cost)
+    for response in gp.RESPONSES:
+        spec = surrogates[response]
+        gamma_k = focus_weights[response]
+        res_scale = max(float(spec.boundary_width), STD_EPS)
+        # Active-boundary factor: constraint k is on the feasible boundary only when all j != k are feasible.
+        if has_feasible_incumbent:
+            other_pof = np.ones(n_valid, dtype=float)
+            for other_resp in gp.RESPONSES:
+                if other_resp != response:
+                    other_pof *= pofs[other_resp]
+        else:
+            other_pof = np.ones(n_valid, dtype=float)
+        active_focus = boundary_focus[response] * other_pof
+        boundary_raw += gamma_k * active_focus * (res_stds[response] / res_scale)
+        mu_cand = challenger_means[response]
+        if mu_cand is not None:
+            model_raw += gamma_k * active_focus * (np.abs(mu_cand - means[response]) / res_scale)
 
     if best_feasible_cost is not None and math.isfinite(best_feasible_cost):
         cost_imp = np.maximum(best_feasible_cost - costs, 0.0)
@@ -867,7 +805,8 @@ def score_candidates(
         exploit_base = joint_pof * cost_imp
 
     beta_eff = guide.effective_beta
-    exploit_raw = exploit_base * (corridor_prior**beta_eff)
+    corridor_weight = corridor_prior**beta_eff
+    exploit_raw = exploit_base * corridor_weight
 
     cost_band = _smooth_cost_band(
         costs,
@@ -875,37 +814,29 @@ def score_candidates(
         band_ratio=guide.cost_band_ratio,
         tail_sigma_ratio=guide.cost_tail_sigma_ratio,
     )
-    pof_gate = _smooth_pof_gate(
-        joint_pof,
-        best_feasible_cost,
-        min_pof=guide.boundary_min_pof,
-        pof_sigma=guide.boundary_pof_sigma,
-        floor=guide.boundary_pof_floor,
-    )
-    boundary_raw *= cost_band * pof_gate
-    model_raw *= cost_band * pof_gate
+    boundary_raw *= cost_band
+    model_raw *= cost_band
 
+    # Normalize all three components on unpenalized raw scores, then apply corridor_prior**beta_eff
+    # outside the mixture (standard piBO ordering: prevents self-cancellation and preserves mode balance).
     scales_in = fixed_scales or {}
-    min_scales = _component_min_scales(best_feasible_cost)
-    exploit_norm, s_exp = _robust_normalize(
-        exploit_raw, scales_in.get("exploit"), min_scale=min_scales["exploit"]
-    )
-    boundary_norm, s_bnd = _robust_normalize(
-        boundary_raw, scales_in.get("boundary"), min_scale=min_scales["boundary"]
-    )
-    model_norm, s_mod = _robust_normalize(
-        model_raw, scales_in.get("model"), min_scale=min_scales["model"]
-    )
-    exploit_norm = _soft_cap_normalized(exploit_norm, cap=DEFAULT_EXPLOIT_NORM_CAP)
-    boundary_norm = _soft_cap_normalized(boundary_norm, cap=DEFAULT_EXPLORE_NORM_CAP)
-    model_norm = _soft_cap_normalized(model_norm, cap=DEFAULT_EXPLORE_NORM_CAP)
+    exploit_norm, s_exp = _robust_normalize(exploit_base, scales_in.get("exploit"))
+    boundary_norm, s_bnd = _robust_normalize(boundary_raw, scales_in.get("boundary"))
+    model_norm, s_mod = _robust_normalize(model_raw, scales_in.get("model"))
 
-    modes = guide.normalized_modes(has_challenger=has_any_challenger)
+    eff_conf = (
+        _compute_exploit_confidence(costs, joint_pof, best_feasible_cost)
+        if exploit_confidence is None
+        else float(np.clip(exploit_confidence, 0.0, 1.0))
+    )
+    modes = _apply_exploit_confidence(
+        guide.normalized_modes(has_challenger=has_any_challenger), eff_conf
+    )
     combined_valid = (
         modes["exploit"] * exploit_norm
         + modes["boundary"] * boundary_norm
         + modes["model"] * model_norm
-    )
+    ) * corridor_weight
     combined_full[valid_indices] = combined_valid
 
     return AcquisitionScores(
@@ -927,6 +858,7 @@ def score_candidates(
         cost_improvement=cost_imp,
         cost_band_weight=cost_band,
         boundary_focus=boundary_focus,
+        exploit_base=exploit_base,
         exploit_raw=exploit_raw,
         boundary_raw=boundary_raw,
         model_raw=model_raw,
@@ -1217,30 +1149,40 @@ def optimize_acquisition(
                 peak = float(np.max(values))
                 return peak if math.isfinite(peak) and peak > STD_EPS else 0.0
 
-            # Normalize over the combined global+local pool with scale floors so vanishing batch peaks cannot blow up polish.
-            min_scales = _component_min_scales(best_feasible_cost)
+            # Normalize exploit on unpenalized exploit_base across the combined global+local pool
+            # so corridor_prior**beta_eff applies cleanly after normalization without self-cancelling.
             fixed_scales = {
-                name: max(_peak_or_zero(g_raw), _peak_or_zero(l_raw), min_scales[name])
+                name: max(_peak_or_zero(g_raw), _peak_or_zero(l_raw)) or 1.0
                 for name, g_raw, l_raw in (
-                    ("exploit", global_scores.exploit_raw, local_scores.exploit_raw),
+                    ("exploit", global_scores.exploit_base, local_scores.exploit_base),
                     ("boundary", global_scores.boundary_raw, local_scores.boundary_raw),
                     ("model", global_scores.model_raw, local_scores.model_raw),
                 )
             }
+            all_costs = np.concatenate([global_scores.cost_per_m, local_scores.cost_per_m])
+            all_pofs = np.concatenate([global_scores.joint_pof, local_scores.joint_pof])
+            pool_exploit_confidence = _compute_exploit_confidence(
+                all_costs, all_pofs, best_feasible_cost
+            )
             has_any_challenger = any(sp.challenger_fitted is not None for sp in surrogates.values())
-            modes = guide.normalized_modes(has_challenger=has_any_challenger)
+            modes = _apply_exploit_confidence(
+                guide.normalized_modes(has_challenger=has_any_challenger),
+                pool_exploit_confidence,
+            )
+
+            beta_eff = guide.effective_beta
 
             def _recombine(sc: AcquisitionScores) -> np.ndarray:
                 if len(sc.valid_indices) == 0:
                     return np.empty(0, dtype=float)
-                exp_n = _soft_cap_normalized(sc.exploit_raw / fixed_scales["exploit"], cap=DEFAULT_EXPLOIT_NORM_CAP)
-                bnd_n = _soft_cap_normalized(sc.boundary_raw / fixed_scales["boundary"], cap=DEFAULT_EXPLORE_NORM_CAP)
-                mod_n = _soft_cap_normalized(sc.model_raw / fixed_scales["model"], cap=DEFAULT_EXPLORE_NORM_CAP)
+                exp_n = sc.exploit_base / fixed_scales["exploit"]
+                bnd_n = sc.boundary_raw / fixed_scales["boundary"]
+                mod_n = sc.model_raw / fixed_scales["model"]
                 return (
                     modes["exploit"] * exp_n
                     + modes["boundary"] * bnd_n
                     + modes["model"] * mod_n
-                )
+                ) * (sc.corridor_prior**beta_eff)
 
             pool_x = np.vstack([global_unit[global_scores.valid_indices], local_cands[local_scores.valid_indices]])
             pool_s = np.concatenate([_recombine(global_scores), _recombine(local_scores)])
@@ -1248,6 +1190,9 @@ def optimize_acquisition(
             pool_x = global_unit[global_scores.valid_indices]
             pool_s = global_scores.combined_score[global_scores.valid_indices]
             fixed_scales = global_scores.normalization_scales
+            pool_exploit_confidence = _compute_exploit_confidence(
+                global_scores.cost_per_m, global_scores.joint_pof, best_feasible_cost
+            )
     else:
         cands = generate_hybrid_candidates(
             n_global=n_global,
@@ -1265,6 +1210,9 @@ def optimize_acquisition(
         pool_x = cands[batch_scores.valid_indices]
         pool_s = batch_scores.combined_score[batch_scores.valid_indices]
         fixed_scales = batch_scores.normalization_scales
+        pool_exploit_confidence = _compute_exploit_confidence(
+            batch_scores.cost_per_m, batch_scores.joint_pof, best_feasible_cost
+        )
 
     if excluded_points:
         unused = [point_key(row) not in excluded_points for row in pool_x]
@@ -1302,6 +1250,7 @@ def optimize_acquisition(
             surrogates,
             **scoring_options,
             fixed_scales=fixed_scales,
+            exploit_confidence=pool_exploit_confidence,
         )
         if not res.valid_mask[0]:
             return 1e6 + box_penalty * 1e4
@@ -1324,6 +1273,7 @@ def optimize_acquisition(
                 surrogates,
                 **scoring_options,
                 fixed_scales=fixed_scales,
+                exploit_confidence=pool_exploit_confidence,
             )
             if scored.valid_mask[0] and float(scored.combined_score[0]) > best_score:
                 best_x = cand_x
@@ -1334,6 +1284,7 @@ def optimize_acquisition(
         surrogates,
         **scoring_options,
         fixed_scales=fixed_scales,
+        exploit_confidence=pool_exploit_confidence,
     )
     if not final.valid_mask[0]:
         raise ValueError("final selected candidate failed geometry check")
@@ -1344,6 +1295,7 @@ def optimize_acquisition(
         "cost_per_m": float(final.cost_per_m[0]),
         "joint_pof": float(final.joint_pof[0]),
         "corridor_prior": float(final.corridor_prior[0]),
+        "exploit_confidence": round(float(pool_exploit_confidence), 4),
         "pof_by_constraint": {r: float(final.pof_by_constraint[r][0]) for r in gp.RESPONSES},
         "predicted_means": {r: float(final.means[r][0]) for r in gp.RESPONSES},
         "calibrated_stds": {r: float(final.calibrated_stds[r][0]) for r in gp.RESPONSES},
