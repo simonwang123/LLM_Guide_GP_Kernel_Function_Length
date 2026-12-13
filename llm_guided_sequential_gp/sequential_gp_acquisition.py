@@ -8,7 +8,7 @@ surrogates to the Bayesian optimization acquisition stage:
   empirical z-score variance calibration (kappa_k).
 - Module 2 interface: AST-validated soft physical corridor prior pi_LLM(x)
   with piBO-style inverse-step decay and dynamic mode weights.
-- Module 3: cost-band-gated limit-state boundary search coupled with residual
+- Module 3: cost-band-gated limit-state boundary search coupled with latent
   epistemic exploration and near-miss challenger model disagreement.
 """
 
@@ -788,7 +788,8 @@ def score_candidates(
         else:
             other_pof = np.ones(n_valid, dtype=float)
         active_focus = boundary_focus[response] * other_pof
-        boundary_raw += gamma_k * active_focus * (res_stds[response] / res_scale)
+        # Use joint latent epistemic std (not marginal res_std, which inflates under additive K_phys + K_res non-identifiability).
+        boundary_raw += gamma_k * active_focus * (lat_stds[response] / res_scale)
         mu_cand = challenger_means[response]
         if mu_cand is not None:
             model_raw += gamma_k * active_focus * (np.abs(mu_cand - means[response]) / res_scale)
@@ -1299,6 +1300,7 @@ def optimize_acquisition(
         "pof_by_constraint": {r: float(final.pof_by_constraint[r][0]) for r in gp.RESPONSES},
         "predicted_means": {r: float(final.means[r][0]) for r in gp.RESPONSES},
         "calibrated_stds": {r: float(final.calibrated_stds[r][0]) for r in gp.RESPONSES},
+        "latent_stds": {r: float(final.latent_stds[r][0]) for r in gp.RESPONSES},
         "phys_stds": {r: float(final.phys_stds[r][0]) for r in gp.RESPONSES},
         "res_stds": {r: float(final.res_stds[r][0]) for r in gp.RESPONSES},
         "normalization_scales": fixed_scales,
