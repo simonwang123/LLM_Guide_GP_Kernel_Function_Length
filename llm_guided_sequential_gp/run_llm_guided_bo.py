@@ -506,6 +506,7 @@ def maybe_run_feature_evolution(
     restarts: int,
     seed: int,
     prompt_renderer: Callable[[dict], str] | None = None,
+    initial_count: int = gp.INITIAL_COUNT,
 ) -> tuple[dict[str, list[dict[str, str]]], dict[str, list[dict[str, str]]], bool, list[str], int | None]:
     """Run upstream causal GP feature evolution when enabled and update near-miss challengers."""
     if feature_mode not in {"evolving_offline", "evolving_live"}:
@@ -538,9 +539,19 @@ def maybe_run_feature_evolution(
         cand_f = replies_dir / f"f_t{n:04d}.json"
         cand_t = replies_dir / f"t{n:04d}.json"
         offline_file = cand_f if cand_f.is_file() else cand_t
-    if not (evo_dir / "request_manifest.json").is_file():
+    manifest_path = evo_dir / "request_manifest.json"
+    # Refresh only unsent legacy live prompts. Never detach a reply or a pending call from its request.
+    needs_prompt = not manifest_path.is_file()
+    if (not needs_prompt and feature_mode == "evolving_live" and api is not None
+            and not (offline_file and offline_file.is_file())
+            and not any((evo_dir / name).exists() for name in ("reply.json", "api_call.json", "provider_response.json"))):
+        needs_prompt = gp.read_json(manifest_path).get("schema_version") != evolution.REQUEST_SCHEMA_VERSION
+    if needs_prompt:
         rows_for_evo = [{"sample_index": idx + 1, **r} for idx, r in enumerate(revealed_rows)]
-        ctx = evolution.make_context(rows_for_evo, x_unit, y, dict(namespace), active_map, baselines)
+        ctx = evolution.make_context(
+            rows_for_evo, x_unit, y, dict(namespace), active_map, baselines,
+            initial_count=initial_count, reference=scaling.namespace,
+        )
         prompt_text = prompt_renderer(ctx) if prompt_renderer is not None else None
         evolution.render_request(evo_dir, ctx, signature=f"bo_feat_t{n:04d}", prompt_text=prompt_text)
 
@@ -915,6 +926,7 @@ def run_pool_replay_arm(
         active_map, challenger_map, new_near_miss, near_miss_notes, last_feat_trigger = maybe_run_feature_evolution(
             step_dir=step_dir,
             revealed_rows=revealed_recs,
+            initial_count=initial_count,
             x_unit=x_unit_tr,
             y=y_tr,
             namespace=ns_tr,
@@ -1348,6 +1360,7 @@ def run_continuous_fem_step(
         restarts=arm.restarts,
         seed=seed + next_step,
         prompt_renderer=prompt_renderer,
+        initial_count=len(seed_records),
     )
 
     specs, health = fit_calibrated_surrogates(

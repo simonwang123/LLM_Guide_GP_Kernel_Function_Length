@@ -156,6 +156,7 @@ def evolve_step(step, rows, x, y, namespace, active, scales, *, signature, repli
         context = evolution.make_context(
             rows, x, y, namespace, active, baselines,
             target_responses=trigger["target_responses"], history_feedback=history_feedback,
+            reference=scaling.namespace,
         )
         context["trigger"] = trigger
         evolution.render_request(request, context, signature=signature)

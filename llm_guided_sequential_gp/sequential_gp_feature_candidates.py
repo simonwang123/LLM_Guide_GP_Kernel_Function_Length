@@ -31,7 +31,7 @@ else:
 
 TEMPLATE = Path(__file__).resolve().parent / "prompts" / "gp_feature_primitives.md"
 PLACEHOLDER = "{primitive_summary_table}"
-UNSAFE_TOKEN = "{unsafe_denominators}"
+SCHEMA_TOKEN = "{response_schema}"
 MIN_CANDIDATES, MAX_CANDIDATES = 5, 6
 PROMPT_RESPONSES = dict(zip(
     ("crest_max_settlement", "body_max_settlement", "body_max_horizontal_displacement"),
@@ -306,6 +306,102 @@ def check_feasible_domain_sanity(
         if abs(skew) > max_abs_skew:
             raise ValueError(f"候选特征全可行域偏度过高 (skew={skew:.2f})，建议改用占总和比例或 log1p 变换")
 
+
+def _rho_text(value: float) -> str:
+    return f"{value:+.2f}" if math.isfinite(value) else "—"
+
+
+def _response_correlations(geometry: pd.DataFrame, response: np.ndarray) -> pd.Series:
+    """Rank again on the supplied rows, including after removing tied extrema."""
+    if len(response) < 3:
+        return pd.Series(np.nan, index=geometry.columns)
+    return geometry.assign(response=response).corr(method="spearman")["response"].drop("response")
+
+
+def _grouped_trends(label: str, raw: pd.DataFrame, response: np.ndarray, rho: pd.Series) -> list[str]:
+    """Check the two strongest raw trends in each other's lower and upper halves."""
+    pair = rho.loc[raw.columns].dropna().abs().nlargest(2).index
+    if len(pair) < 2:
+        return []
+    rows = []
+    for target, split in (pair, pair[::-1]):
+        values = raw[split].to_numpy()
+        low, high = np.array_split(np.argsort(values, kind="stable"), 2)
+        if values[low[-1]] == values[high[0]]:
+            continue  # Do not split tied designs arbitrarily.
+        cells = []
+        for group in (low, high):
+            corr = _response_correlations(raw.iloc[group][[target]], response[group])[target]
+            cells.append(_rho_text(corr))
+        rows.append(f"| {label} | {target} | {split} | {cells[0]} | {cells[1]} |")
+    return rows
+
+
+def _initial_summary(namespace: dict[str, np.ndarray], y: np.ndarray) -> str:
+    """Describe observed geometry and FEM trends only, without a surrogate or later outcomes."""
+    raw = pd.DataFrame({f"x{i}": namespace[name] for i, name in enumerate(DESIGN_VARIABLES, 1)})
+    # The dam height is fixed and d_ds_perp is exactly x8. Show each quantity once.
+    geometry = raw.copy()
+    for name in primitives.PRIMITIVE_METADATA:
+        if name not in {"H_dam", "d_ds_perp"}:
+            geometry[name] = namespace[name]
+    geometry["Y_c_sec-h_drain"] = namespace["Y_c_sec"] - namespace["h_drain"]
+    bounds = (data_io.DESIGN_BOUNDS[name] for name in DESIGN_VARIABLES)
+    lines = [
+        f"初始断面共 {len(y)} 个，坝高 H_dam 为 {namespace['H_dam'][0]:g} m。",
+        "设计边界为 " + "，".join(f"x{i} [{lo:g},{hi:g}]" for i, (lo, hi) in enumerate(bounds, 1)) + "。",
+    ]
+    offsets = namespace["H_dam"] - namespace["h_drain"] - raw["x4"] - raw["x6"]
+    if np.allclose(offsets, offsets.iloc[0], rtol=0, atol=1e-6):
+        lines.append(f"这些断面满足 H_dam − h_drain = {offsets.iloc[0]:g} m + x4 + x6。")
+    lines.extend([
+        "Y_c_sec-h_drain 为形心相对次堆石底面的高度，使用时须展开为高度差。",
+        "",
+        "| 响应 | 均值 mm | 标准差 mm | 观测范围 mm | 去两端后样本数 |",
+        "|---|---:|---:|---:|---:|",
+    ])
+    correlations, grouped = [], []
+    for j, observed in enumerate(y.T, 1):
+        label = f"C{j}"
+        keep = (observed > observed.min()) & (observed < observed.max())
+        mm = observed * 1000
+        lines.append(f"| {label} | {mm.mean():.1f} | {mm.std(ddof=1):.1f} | "
+                     f"[{mm.min():.1f}, {mm.max():.1f}] | {keep.sum()} |")
+        full = _response_correlations(geometry, observed)
+        trimmed = _response_correlations(geometry.loc[keep], observed[keep])
+        correlations.append((full, trimmed))
+        grouped.extend(_grouped_trends(label, raw, observed, full))
+
+    lines.extend([
+        "",
+        "| 几何量 | 观测范围 | C1 全体 / 去两端 | C2 全体 / 去两端 | C3 全体 / 去两端 |",
+        "|---|---:|---:|---:|---:|",
+    ])
+    for name, values in geometry.items():
+        cells = [f"{_rho_text(full[name])} / {_rho_text(trimmed[name])}" for full, trimmed in correlations]
+        lines.append(f"| `{name}` | [{values.min():.2f}, {values.max():.2f}] | " + " | ".join(cells) + " |")
+    # Report overlap among inputs only. Candidate screening remains a separate step.
+    matrix = geometry.corr(method="spearman")
+    pairs = matrix.where(np.triu(np.ones(matrix.shape, dtype=bool), k=1)).stack()
+    strongest = pairs.abs().nlargest(5)
+    strongest = strongest[strongest > 0.95]
+    if not strongest.empty:
+        examples = "、".join(f"`{a}` 与 `{b}` {pairs[a, b]:+.3f}" for a, b in strongest.index)
+        lines.extend(["", f"几何量之间的高秩相关（绝对值超过 0.95，最多列五对）有 {examples}。"
+                      "这提示信息可能重叠，实际候选仍须单独检验。"])
+    if grouped:
+        lines.extend([
+            "",
+            "每个响应取与其全样本秩相关绝对值最大的两个原始变量，轮流按其中一个从低到高平分，"
+            "再计算另一个与该响应的组内秩相关。分界同值时跳过该分组。分组与选变量使用同一批数据，未控制其余变量。",
+            "",
+            f"| 响应 | 观察量 | 分组依据 | 低组 {len(y) // 2} 点 | 高组 {len(y) // 2} 点 |",
+            "|---|---|---|---:|---:|",
+            *grouped,
+        ])
+    return "\n".join(lines)
+
+
 def render(initial_csv: Path, output: Path, geometry_template: Path | None = None) -> dict:
     initial_hash = data_io.sha256(initial_csv)
     rows = data_io.read_csv(
@@ -325,46 +421,11 @@ def render(initial_csv: Path, output: Path, geometry_template: Path | None = Non
         if name in SYMBOL_UNITS or name in ALIAS_TO_CANONICAL
     }
 
-    summary = [
-        "统计仅来自初始样本 1–20（样本量较小，Spearman 相关系数仅作方向参考，切勿机械拟合偶然高相关）。",
-        "",
-        "| 响应 | 均值 (mm) | 样本标准差 (mm) | 观测范围 (mm) |",
-        "|---|---:|---:|---:|",
-    ]
-    for key, values in zip(PROMPT_RESPONSES, 1000 * y.T, strict=True):
-        summary.append(f"| `{key}` | {values.mean():.1f} | {values.std(ddof=1):.1f} | [{values.min():.1f}, {values.max():.1f}] |")
-    summary.extend([
-        "",
-        "| 原语 | 单位 | 观测范围（量级参考） | 定义 | ρ(C1) | ρ(C2) | ρ(C3) |",
-        "|---|---|---:|---|---:|---:|---:|",
-    ])
-    response_ranks = pd.DataFrame(y).rank()
-    for name, meta in primitives.PRIMITIVE_METADATA.items():
-        values = namespace[name]
-        ranks = pd.Series(values).rank()
-        correlations = response_ranks.corrwith(ranks) if ranks.nunique() > 1 else [math.nan] * 3
-        rho = " | ".join(f"{v:+.2f}" if math.isfinite(v) else "N/A" for v in correlations)
-        lo, hi = float(values.min()), float(values.max())
-        bounds_str = f"[{lo:.0f}, {hi:.0f}]" if meta["unit"] == "m^2" else f"[{lo:.1f}, {hi:.1f}]"
-        summary.append(f"| `{name}` | {meta['unit']} | {bounds_str} | {meta['desc']} | {rho} |")
-
-    summary.extend([
-        "",
-        "### 常见无量纲构型方向参考（未按相关性排序，仅供物理机理联想）",
-        "| 机理方向 | 典型表达式示例 | 物理意义 |",
-        "|---|---|---|",
-        "| 分区面积占比 | `A_sec / A_tot`、`A_mod / A_tot`、`A_ds_shell / A_tot` | 软弱压缩区、顶帽加强区与下游保护壳相对规模 |",
-        "| 刚柔比值（防长尾求和分母） | `A_sec / (A_sec + A_drain)`、`A_mod / (A_mod + A_main)` | 软弱区与高刚度支承骨架相对份额 |",
-        "| 软区空间位置与相对净距 | `Y_c_sec / H_dam`、`X_c_sec / B_bot`、`d_us_min / B_bot`、`d_ds_perp / B_bot` | 软弱区高程、偏心及上下游约束净距 |",
-        "| 坡比不对称与细长比 | `(x2 - x1) / (x1 + x2)`、`W_sec_mean / B_bot`、`h_drain / H_dam` | 上下游边坡非对称性与局部几何尺度比 |",
-    ])
-
     template = TEMPLATE.read_text(encoding="utf-8")
-    if template.count(PLACEHOLDER) != 1:
-        raise ValueError("物理特征模板应包含一个原语统计占位符")
-    rendered = template.replace(PLACEHOLDER, "\n".join(summary))
-    if UNSAFE_TOKEN in rendered:
-        rendered = rendered.replace(UNSAFE_TOKEN, ", ".join(sorted(UNSAFE_STANDALONE_DENOMINATORS)))
+    if template.count(PLACEHOLDER) != 1 or template.count(SCHEMA_TOKEN) != 1:
+        raise ValueError("物理特征模板须各含一个初始诊断与响应格式占位符")
+    schema = json.dumps({key: [] for key in PROMPT_RESPONSES}, ensure_ascii=False)
+    rendered = template.replace(PLACEHOLDER, _initial_summary(namespace, y)).replace(SCHEMA_TOKEN, schema)
     prompt = rendered.encode("utf-8")
     # 保存本地求值所需的几何快照。API 请求只使用渲染后的统计摘要。
     context = {"design_ids": design_ids, "geometry_template": str(config.template_path.resolve()),

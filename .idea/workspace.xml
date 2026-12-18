@@ -10,10 +10,9 @@
     <option name="selectedModelId" value="auto" />
   </component>
   <component name="ChangeListManager">
-    <list default="true" id="03cc5731-443d-4c81-9cf3-31d9856830d6" name="更改" comment="给大模型的提示词进行优化（特征进化提示词奥卡姆化 + SCBO 重启跨盆地跳出模式）">
+    <list default="true" id="03cc5731-443d-4c81-9cf3-31d9856830d6" name="更改" comment="修正贝叶斯优化（BO）在约束边界探索时使用的不确定性指标，避免加性 GP 的残差不确定性虚高，误导下一轮采样">
       <change beforePath="$PROJECT_DIR$/.idea/llm-guide-gp.iml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/llm-guide-gp.iml" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_acquisition.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_acquisition.py" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -26,7 +25,7 @@
     </persistenceIdMap>
   </component>
   <component name="EmbeddingIndexingInfo">
-    <option name="cachedIndexableFilesCount" value="673" />
+    <option name="cachedIndexableFilesCount" value="679" />
   </component>
   <component name="FileTemplateManagerImpl">
     <option name="RECENT_TEMPLATES">
@@ -213,7 +212,9 @@
       <workItem from="1796118762489" duration="38094000" />
       <workItem from="1796471359917" duration="520000" />
       <workItem from="1796472728841" duration="26121000" />
-      <workItem from="1796802615164" duration="1619000" />
+      <workItem from="1796802615164" duration="3123000" />
+      <workItem from="1797135208476" duration="6038000" />
+      <workItem from="1797486441689" duration="5507000" />
     </task>
     <task id="LOCAL-00001" summary="LLM引导高斯过程建模，具体是通过改变核函数长度尺度先验来引导GP代理模型构建">
       <option name="closed" value="true" />
@@ -423,7 +424,8 @@
     <MESSAGE value="上一个版本的代码中，没有把“防坍缩”和“前沿引导”这两个好想法真正做成正向增益，并且提示词也过于苛刻，扼杀大模型创造性。本版本对上述问题进行修改" />
     <MESSAGE value="上一个版本实验效果非常差，所以我尽可能去除了多余的超参数，让方法变得简洁" />
     <MESSAGE value="给大模型的提示词进行优化（特征进化提示词奥卡姆化 + SCBO 重启跨盆地跳出模式）" />
-    <option name="LAST_COMMIT_MESSAGE" value="给大模型的提示词进行优化（特征进化提示词奥卡姆化 + SCBO 重启跨盆地跳出模式）" />
+    <MESSAGE value="修正贝叶斯优化（BO）在约束边界探索时使用的不确定性指标，避免加性 GP 的残差不确定性虚高，误导下一轮采样" />
+    <option name="LAST_COMMIT_MESSAGE" value="修正贝叶斯优化（BO）在约束边界探索时使用的不确定性指标，避免加性 GP 的残差不确定性虚高，误导下一轮采样" />
   </component>
   <component name="com.intellij.coverage.CoverageDataManagerImpl">
     <SUITE FILE_PATH="coverage/LLM_Guide_GP$test11111.coverage" NAME="test11111 覆盖结果" MODIFIED="1796463267221" SOURCE_PROVIDER="com.intellij.coverage.DefaultCoverageFileProvider" RUNNER="coverage.py" COVERAGE_BY_TEST_ENABLED="false" COVERAGE_TRACING_ENABLED="false" WORKING_DIRECTORY="$PROJECT_DIR$" />

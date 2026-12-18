@@ -37,7 +37,8 @@ PROMPT_TEMPLATE = Path(__file__).resolve().parent / "prompts" / "gp_feature_evol
 CONTEXT_TOKEN = "{{CONTEXT_JSON}}"
 BRIEF_TOKEN = "{{DIAGNOSTIC_BRIEF}}"
 DENOMINATOR_TOKEN = "{{UNSAFE_DENOMINATORS}}"
-REQUEST_SCHEMA_VERSION = 5
+REQUEST_SCHEMA_VERSION = 6
+DIAGNOSTIC_WINDOW = 10
 TOP_COUNT = 3
 PROPOSAL_COUNT = 2
 FEATURE_CAP = features.FEATURE_CAP
@@ -55,8 +56,6 @@ ACTIVE_COLLINEARITY_WARN_RHO = 0.90
 ACTIVE_COLLINEARITY_DROP_RHO = 0.98
 SHIFT_MIN_EFFECT_Z = 0.50
 SHIFT_STRONG_EFFECT_Z = 0.75
-SPARSE_SSE_SHARE_PCT = 55
-HIGH_SHARE_WEAK_RHO_CUTOFF = 0.25
 
 
 def should_trigger_evolution(
@@ -311,7 +310,110 @@ def _tail_primitive_shifts(namespace: dict, residual: np.ndarray) -> tuple[list[
     return shifts[:4], {"underestimated_tail": int(k_pos), "overestimated_tail": int(k_neg)}
 
 
-def response_context(rows, x, y, namespace, formulas, baseline, *, history_feedback=None):
+def filter_valid_signals(raw_signals, namespace, basis, reference, *, limit=2):
+    """Keep a small set of legal, distinct probes for the prompt only."""
+    selected, columns = [], []
+    for signal in raw_signals:
+        probe = {"name": "diagnostic_probe", "expression": signal["expression"], "physical_rationale": "残差诊断"}
+        try:
+            _, column = candidates.validate_candidate(probe, namespace, basis, ref_namespace=reference)
+        except features.FORMULA_ERRORS:
+            continue
+        if any(abs(_spearman_corr(column, other) or 0) > ACTIVE_COLLINEARITY_WARN_RHO for other in columns):
+            continue
+        selected.append(dict(signal))
+        columns.append(column)
+        if len(selected) == limit:
+            break
+    return selected
+
+
+def _prefix_diagnostics(y, residual, namespace, baseline, initial_count, hard, probes, *, horizontal):
+    """Summarize already revealed outcomes and existing out-of-sample errors without fitting a GP."""
+    n = len(y)
+    initial_count = min(initial_count, n)
+    keep = np.ones(n, dtype=bool)
+    keep[hard] = False
+    preq = baseline.get("prequential") or {}
+    # Prequential validation may cover only a suffix. Its saved sample indices are one-based.
+    indices = np.asarray(preq.get("sample_indices", []), dtype=int) - 1
+    errors = np.asarray(preq.get("residual_m", []), dtype=float)
+    if len(indices) != len(errors) or np.any((indices < 0) | (indices >= n)):
+        raise ValueError("prequential residuals must align with the revealed sample indices")
+    recent = np.flatnonzero(indices >= initial_count)[-DIAGNOSTIC_WINDOW:]
+    forward = indices[recent]
+    tail = slice(max(initial_count, n - DIAGNOSTIC_WINDOW), n)
+
+    def stats(values):
+        return {
+            "rho_initial": _spearman_corr(values[:initial_count], y[:initial_count]),
+            "rho_response": _spearman_corr(values, y),
+            "rho_cluster": _spearman_corr(values, residual),
+            "rho_cluster_trimmed": _spearman_corr(values[keep], residual[keep]),
+            "rho_forward": _spearman_corr(values[forward], errors[recent]),
+        }
+
+    lengths = (baseline.get("length_scales") or {}).get("residual") or {}
+    variables = {}
+    for j, name in enumerate(gp.VARIABLES, 1):
+        values = np.asarray(namespace[name], dtype=float)
+        window = values[tail]
+        length = lengths.get(name)
+        variables[f"x{j}"] = {
+            **stats(values),
+            "length_scale": float(length) if length is not None and np.isfinite(length) else None,
+            "recent_range": [float(window.min()), float(window.max())] if window.size else None,
+        }
+    ranked = sorted((v["length_scale"], k) for k, v in variables.items() if v["length_scale"] is not None)
+    selected = [k for _, k in ranked[:2]]
+    strongest = max(variables, key=lambda k: abs(variables[k]["rho_cluster"] or 0.0))
+    if strongest not in selected and variables[strongest]["rho_cluster"] is not None:
+        selected.append(strongest)
+
+    catalog = {expr: values for _, expr, values in _residual_signal_catalog(namespace)}
+    for probe in probes:
+        probe.update(stats(catalog[probe["expression"]]))
+    result = {
+        "probes": probes,
+        "variables": variables, "selected": selected, "forward_count": len(forward),
+        "prequential_count": len(errors),
+        "recent_count": n - tail.start, "trimmed_count": len(hard),
+    }
+    if horizontal and initial_count >= 6:
+        heights = np.asarray(namespace["secondary_height"])[:initial_count]
+        slope = np.asarray(namespace["downstream_slope"])
+        groups = np.array_split(np.argsort(heights, kind="stable"), 2)
+        if heights[groups[0][-1]] < heights[groups[1][0]]:
+            result["slope_by_height"] = [
+                {"n": len(group), "rho": _spearman_corr(slope[group], y[group])} for group in groups
+            ]
+    return result
+
+
+def case_geometry(namespace, idx, fields):
+    """Physical units only. The two differences use the secondary zone bottom as the datum."""
+    values = {}
+    for field in fields:
+        if field in ("H_dam-h_drain", "Y_c_sec-h_drain"):
+            value = namespace[field.split("-")[0]][idx] - namespace["h_drain"][idx]
+        else:
+            name = gp.VARIABLES[int(field[1:]) - 1] if field.startswith("x") else field
+            value = namespace[name][idx]
+        values[field] = round(float(value), 3)
+    return values
+
+
+def _case_fields(response, selected):
+    base = {
+        "crest_max_settlement_m": ["x4", "W_sec_mean", "X_c_sec"],
+        "dam_max_settlement_m": ["x4", "x6", "x8", "W_sec_mean"],
+        "dam_max_horizontal_displacement_m": ["x2", "x6", "H_dam-h_drain", "Y_c_sec-h_drain"],
+    }
+    return list(dict.fromkeys([*base.get(response, ()), *selected]))
+
+
+def response_context(rows, x, y, namespace, formulas, baseline, *, history_feedback=None,
+                     response=None, initial_count=gp.INITIAL_COUNT, reference=None):
     residual = np.asarray(baseline["residual_m"], dtype=float)
     order = np.argsort(-np.abs(residual), kind="stable")
     hard = order[:TOP_COUNT]
@@ -343,10 +445,20 @@ def response_context(rows, x, y, namespace, formulas, baseline, *, history_feedb
     top3_sse_share_pct = round(100.0 * float(np.sum(residual[hard] ** 2)) / sse) if sse > 0 else 0
     top3_sparse_count = sum(1 for idx in hard if nn_dist[idx] >= sparse_cutoff)
 
+    signals = _residual_signal_correlations(namespace, x, residual, active_columns=active_columns)
+    basis = np.column_stack([np.ones(len(x)), x - x.mean(axis=0)])
+    probes = filter_valid_signals(signals, namespace, basis, reference)
+    diagnostics = _prefix_diagnostics(
+        y, residual, namespace, baseline, initial_count, hard, probes,
+        horizontal=response == "dam_max_horizontal_displacement_m",
+    )
+    fields = _case_fields(response, diagnostics["selected"])
     top_cases = []
     for idx in hard:
         top_cases.append({
             "sample_index": int(rows[idx]["sample_index"]),
+            "prefix_index": int(idx),
+            "geometry": case_geometry(namespace, idx, fields),
             "observed_mm": round(float(y[idx]) * 1000.0, 2),
             "cluster_pred_mm": round(float(baseline["predicted_m"][idx]) * 1000.0, 2),
             "residual_mm": round(float(residual[idx]) * 1000.0, 2),
@@ -370,6 +482,7 @@ def response_context(rows, x, y, namespace, formulas, baseline, *, history_feedb
         "cluster_mae_mm": round(float(baseline["mae_m"]) * 1000.0, 2),
         "cluster_nrmse": round(float(baseline["nrmse"]), 3),
         "cluster_nlpd": round(float(baseline["nlpd"]), 3),
+        "prequential_rmse_mm": round(float(baseline["prequential"]["rmse_m"]) * 1000, 2) if baseline.get("prequential") else None,
         "prequential_nrmse": round(float(baseline["prequential"]["nrmse"]), 3) if baseline.get("prequential") else None,
         "map_score": round(float(baseline["map_score"]), 2) if "map_score" in baseline else None,
         "physical_signal_share_mean": round(float(baseline.get("physical_signal_share_mean", 0.0)), 2),
@@ -378,18 +491,30 @@ def response_context(rows, x, y, namespace, formulas, baseline, *, history_feedb
         "tail_group_counts": tail_counts,
         "top3_sse_share_pct": int(top3_sse_share_pct),
         "top3_sparse_count": int(top3_sparse_count),
-        "top_residual_signals": _residual_signal_correlations(
-            namespace, x, residual, active_columns=active_columns,
-        ),
+        "top_residual_signals": signals,
+        "diagnostics": diagnostics,
         "top_group_primitive_shifts": primitive_shifts,
         "top_residual_cases": top_cases,
     }
 
 
-def make_context(rows, x, y, namespace, active, baselines, *, target_responses=None, history_feedback=None):
+def _bottom_offset(namespace):
+    offsets = (namespace["H_dam"] - namespace["h_drain"]
+               - namespace["modulus_zone_height"] - namespace["secondary_height"])
+    if np.allclose(offsets, offsets[0], rtol=0, atol=1e-6):
+        return round(float(offsets[0]), 6)
+    return None
+
+
+def make_context(rows, x, y, namespace, active, baselines, *, target_responses=None, history_feedback=None,
+                 initial_count=gp.INITIAL_COUNT, reference=None):
     targets = list(gp.RESPONSES if target_responses is None else target_responses)
     history = history_feedback or {}
+    initial_count = min(initial_count, len(rows))
     return {
+        "initial_count": initial_count,
+        "dam_height_m": float(namespace["H_dam"][0]),
+        "bottom_offset_m": _bottom_offset(namespace),
         "sample_count": len(rows), "response_unit": "mm",
         "residual_definition": "observed minus out-of-cluster Ward spatial CV prediction",
         "top_residual_case_limit": TOP_COUNT,
@@ -402,7 +527,8 @@ def make_context(rows, x, y, namespace, active, baselines, *, target_responses=N
         "responses": {
             response: response_context(
                 rows, x, y[:, j], namespace, active[response], baselines[response],
-                history_feedback=history.get(response),
+                history_feedback=history.get(response), response=response,
+                initial_count=initial_count, reference=reference,
             )
             for j, response in enumerate(gp.RESPONSES)
         },
@@ -441,8 +567,8 @@ def _format_trigger_note(context: dict, resp: str) -> str:
     reasons.extend(_online_anomaly_reasons(context, resp))
     win_str = f"（窗口样本 #{resp_indices[0]}–#{resp_indices[-1]}）" if resp_indices else ""
     if not reasons:
-        return f"触发来源：`{mode}` 例行检查{win_str}"
-    return f"触发来源：`{mode}`（{'；'.join(reasons)}）{win_str}"
+        return f"本轮为 `{mode}` 例行检查{win_str}。"
+    return f"本轮由 `{mode}` 触发{win_str}。{'。'.join(reasons)}。"
 
 
 def format_history_feedback(history: list[dict]) -> list[str]:
@@ -460,10 +586,15 @@ def format_history_feedback(history: list[dict]) -> list[str]:
         "physical_length_scales": "物理长度尺度", "prior_penalty_increase": "先验惩罚增幅",
         "optimizer_failures": "优化器失败次数",
     }
+
+    def priority(trial):
+        gain = trial["composite_gain"]
+        return trial["adopted"], bool(trial["gate_passed"]), gain if gain is not None else -math.inf
+
     for example in history:
         state = "（现役）" if example["active"] else "（曾移出模型）" if example["previously_removed"] else ""
         lines.append(f"- `{example['formula_id'][:10]}` `{example['expression']}` · {labels[example['kind']]}{state}")
-        for trial in example["trials"]:
+        for trial in sorted(example["trials"], key=priority, reverse=True)[:1]:
             before = ", ".join(f"`{expr}`" for expr in trial["before"]) or "8D 空特征组"
             action = {"add": "新增", "replace": "替换"}[trial["action"]]
             status = "采纳" if trial["adopted"] else "通过但未采纳" if trial["gate_passed"] else "未采纳"
@@ -476,7 +607,7 @@ def format_history_feedback(history: list[dict]) -> list[str]:
             summary = f"，{'、'.join(gains)}" if gains else ""
             lines.append(f"  - t={trial['t']}，以 {before} 为对照，{action}{status}{summary}。")
             failed = []
-            for name, check in trial["failed_checks"].items():
+            for name, check in list(trial["failed_checks"].items())[:2]:
                 percent = name.endswith("_gain") and name != "ana_nlpd_gain" or name in {"physical_signal_share", "composite_gain_vs_8d"}
                 spec = ".2%" if percent else ".4g"
                 value = check["value"]
@@ -485,9 +616,9 @@ def format_history_feedback(history: list[dict]) -> list[str]:
                 expected = f"{check['operator']} {check['threshold']:{spec}}"
                 if check.get("expected_count") is not None:
                     expected += f"、共 {check['expected_count']} 维"
-                failed.append(f"{check_labels[name]} {observed}，要求 {expected}")
+                failed.append(f"{check_labels.get(name, name)} {observed}，要求 {expected}")
             if failed:
-                lines.append(f"    未过门槛：{'；'.join(failed)}。")
+                lines.append(f"    以下指标未过门槛。{'。'.join(failed)}。")
         online = example["online"]
         if online is not None:
             gain = online["rmse_gain_vs_8d"]
@@ -499,190 +630,120 @@ def format_history_feedback(history: list[dict]) -> list[str]:
     return lines
 
 
-def format_diagnostic_brief(context: dict) -> str:
-    """Render context into compact Markdown tables so the LLM avoids raw float overload."""
-    targets = context.get("target_responses") or context.get("trigger", {}).get("target_responses") or list(gp.RESPONSES)
-    trigger_mode = (context.get("trigger") or {}).get("mode", "milestones")
+def _rho(value):
+    return "—" if value is None else f"{value:+.2f}"
+
+
+def _signal_table(info):
+    diag = info["diagnostics"]
+    variables = diag["variables"]
+    selected = diag["selected"]
+    ranked = sorted((v["length_scale"], k) for k, v in variables.items() if v["length_scale"] is not None)
+    lengths = "、".join(f"{k}={length:.2f}" for length, k in ranked[:2])
     lines = [
-        f"## 当前已观测前缀摘要（样本数 t = {context['sample_count']}，触发模式 `{trigger_mode}`）",
+        f"最短两项 ARD 长度尺度为 {lengths or '未提供'}。留簇误差最大的三点占平方误差 {info['top3_sse_share_pct']}%。",
         "",
-        f"- **本轮需处理的目标响应**：`{', '.join(targets)}`（仅需在 JSON 中输出这些键）",
-        "- **残差定义**：`真值 - 空间聚簇外推预测`（正值 = `低估`，负值 = `高估`；Top-3 画像以相对偏差%展示）",
-        "",
-        "### 允许使用的变量与几何原语（精简速查表）",
-        "| 符号 / 别名 | 单位 | 含义 |",
-        "|---|---|---|",
+        "| 诊断量 | 初始响应 | 全体响应 | 留簇残差 | 去三点后留簇 | 前向残差 |",
+        "|---|---:|---:|---:|---:|---:|",
     ]
-    var_descs = {
-        "upstream_slope": "上游坡比 H/V (`x1`)",
-        "downstream_slope": "下游坡比 H/V (`x2`)",
-        "crest_width": "坝顶宽度 (`x3`)",
-        "modulus_zone_height": "增模区高度 (`x4`)",
-        "secondary_top_width": "次堆石区顶宽 (`x5`)",
-        "secondary_height": "次堆石区高度 (`x6`)",
-        "secondary_bottom_width": "次堆石区底宽 (`x7`)",
-        "secondary_right_slope_distance": "次堆石右腰距下游参考线法向距离 (`x8` / `d_ds_perp`)",
-    }
-    alias_for = {canonical: alias for alias, canonical in context["aliases"].items() if alias.startswith("x")}
-    for name, unit in context["original_variable_units"].items():
-        alias = alias_for.get(name, "")
-        label = f"`{name}` (`{alias}`)" if alias else f"`{name}`"
-        lines.append(f"| {label} | {unit} | {var_descs.get(name, name)} |")
-    for pname, meta in context["primitive_catalog"].items():
-        lines.append(f"| `{pname}` | {meta['unit']} | {meta['desc']} |")
+    for label, item in ([(k, variables[k]) for k in selected] + [(p["expression"], p) for p in diag["probes"]]):
+        cells = [_rho(item[k]) for k in ("rho_initial", "rho_response", "rho_cluster", "rho_cluster_trimmed", "rho_forward")]
+        lines.append(f"| `{label}` | " + " | ".join(cells) + " |")
+    lines.append("")
+    ranges = []
+    for k in selected:
+        bounds = variables[k]["recent_range"]
+        if bounds:
+            ranges.append(f"{k} {bounds[0]:.2f}–{bounds[1]:.2f}")
+    if ranges:
+        lines.append(f"近 {diag['recent_count']} 个新增点的范围为 " + "、".join(ranges)
+                     + f"。前向相关使用 {diag['forward_count']} 个已验证点。")
+    if groups := diag.get("slope_by_height"):
+        parts = "、".join(f"{_rho(g['rho'])}（{g['n']} 点）" for g in groups)
+        lines.append(f"初始点按 x6 由低到高分两组，组内 x2 与 C3 秩相关为 {parts}。没有控制其他变量，不能据此确定交互或幂次。")
+    for probe in diag["probes"]:
+        if (rho := probe.get("max_active_rho")) is not None and abs(rho) >= ACTIVE_COLLINEARITY_WARN_RHO:
+            lines.append(f"`{probe['expression']}` 与在役特征高度相关（{rho:+.2f}），注意信息重复。")
+    return lines
 
-    for resp in targets:
-        rdata = context["responses"][resp]
-        counts = rdata["residual_group_counts"]
-        current_str = ", ".join(f"`{f['name']} = {f['expression']}`" for f in rdata["current_formulas"]) or "无（当前为同先验非对称正则化 8D 基线 GP）"
-        signals = rdata.get("top_residual_signals", [])
-        shifts = rdata.get("top_group_primitive_shifts", [])
-        max_rho = max((abs(s["rho_residual"]) for s in signals), default=0.0)
-        phys_share = float(rdata.get("physical_signal_share_mean", 0.0))
-        top3_sse_pct = int(rdata.get("top3_sse_share_pct", 0))
-        top3_sparse = int(rdata.get("top3_sparse_count", 0))
-        sparse_dominated = top3_sse_pct >= SPARSE_SSE_SHARE_PCT and top3_sparse >= 2
-        no_cross_signal = max_rho < MIN_RESIDUAL_SIGNAL_ABS_RHO and not shifts
-        high_share_quiet = phys_share >= 0.50 and max_rho < HIGH_SHARE_WEAK_RHO_CUTOFF
-        anomaly_flagged = bool(_online_anomaly_reasons(context, resp))
 
-        if high_share_quiet and not anomaly_flagged:
-            health_note = (
-                f"提示：当前在役物理特征已承担主要信号方差（占比 {phys_share:.2f}），且残差中无强全局相关性线索（|ρ| < {HIGH_SHARE_WEAK_RHO_CUTOFF:.2f}），"
-                "建议直接返回 `[]` 保持现状，避免强行叠特征或替换破坏已有机制。"
-            )
-        elif high_share_quiet and anomaly_flagged:
-            health_note = (
-                f"提示：当前在役特征占比已达 {phys_share:.2f} 且全局相关较弱（|ρ| < {HIGH_SHARE_WEAK_RHO_CUTOFF:.2f}），但近期盲测窗口触发了在线异常；"
-                "请优先检查尾部几何偏移是否指向缺失的补充/替代机理，若无可靠机理仍应返回 `[]` 保护在役特征。"
-            )
-        elif no_cross_signal:
-            sparse_desc = (
-                f"，且高残差高度集中在个别稀疏边界点（Top-3 占总平方误差约 {top3_sse_pct}%），更像是局部采样稀疏而非全局缺失规律"
-                if sparse_dominated else ""
-            )
-            health_note = (
-                f"提示：当前全局残差无显著单调线索（|ρ| < {MIN_RESIDUAL_SIGNAL_ABS_RHO:.2f}）且显著高低估尾部无明显几何偏移{sparse_desc}，"
-                "建议直接返回 `[]` 保持现状，切勿硬凑过拟合公式。"
-            )
-        elif sparse_dominated:
-            health_note = (
-                f"提示：高残差集中于稀疏边界断面（Top-3 占总平方误差约 {top3_sse_pct}%），但仍存在跨样本残差线索；"
-                "请基于全样本单调/偏移方向提出平滑全局无量纲比例，禁止专为孤立点构造特异公式。"
-            )
-        else:
-            health_note = "提示：存在显著的跨断面残差相关性或高低估尾部几何偏移，可提出 1 ~ 2 条机理互补的候选公式（若无把握也可返回 `[]`）。"
+def _case_table(label, info):
+    online = info.get("online", {})
+    cases = info["top_residual_cases"][:1]
+    if not cases:
+        return []
+    fields = list(cases[0]["geometry"])
+    rows = [
+        ("留簇 #" + str(c["sample_index"]), c["observed_mm"], c["cluster_pred_mm"], c["residual_mm"],
+         c["geometry"], online.get("cluster_material", "未记录"))
+        for c in cases
+    ]
+    for c in online.get("examples", ()):
+        rows.append((c["label"], c["observed_mm"], c["mean_mm"], c["error_mm"], c["geometry"], c["material"]))
+    lines = [
+        "",
+        "| 响应 | 来源 | FEM mm | 预测 mm | 偏差 mm | " + " | ".join(fields) + " | 极值材料 |",
+        "|---|---|---:|---:|---:|" + "---:|" * len(fields) + "---|",
+    ]
+    for source, observed, predicted, residual, geo, material in rows:
+        values = " | ".join(f"{geo[name]:.3f}" for name in fields)
+        lines.append(f"| {label} | {source} | {observed:.1f} | {predicted:.1f} | {residual:+.1f} | {values} | {material} |")
+    return lines
 
-        preq_str = f"，因果前向 NRMSE = `{rdata['prequential_nrmse']:.3f}`" if rdata.get("prequential_nrmse") is not None else ""
+
+def format_diagnostic_brief(context: dict) -> str:
+    """Render the same prefix diagnostics for standalone, replay and GeoStudio requests."""
+    n, start = context["sample_count"], context["initial_count"]
+    lines = [
+        f"本轮已揭晓 {start} 个初始样本和 {n - start} 个新增样本。坝高 {context['dam_height_m']:g} m。",
+        "设计边界为 " + "，".join(f"x{i} [{lo:g},{hi:g}]" for i, (lo, hi) in enumerate(gp.BOUNDS.values(), 1)) + "。",
+    ]
+    if (offset := context["bottom_offset_m"]) is not None:
+        lines.append(f"当前断面满足 H_dam − h_drain = {offset:g} m + x4 + x6。")
+    lines.extend(["", "## 3. 分响应诊断线索"])
+    names = ("坝顶最大沉降", "坝体最大沉降", "坝体最大水平位移")
+    for response in context["target_responses"]:
+        j = gp.RESPONSES.index(response)
+        label = f"C{j + 1}"
+        info = context["responses"][response]
+        online = info.get("online", {})
+        active = "、".join(f"`{f['expression']}`" for f in info["current_formulas"]) or "无"
+        preq = info["prequential_rmse_mm"]
+        preq_count = info["diagnostics"]["prequential_count"]
+        preq_text = f"{preq:.2f} mm（{preq_count} 点）" if preq is not None else "暂缺"
         lines.extend([
-            "",
-            f"### 目标响应：`{resp}`",
-            f"- **{_format_trigger_note(context, resp)}**",
-            f"- **当前在役公式**：{current_str}",
-            f"- **模型健康度**：Clust-8 NRMSE = `{rdata['cluster_nrmse']:.3f}`{preq_str}，物理核方差占比 = `{phys_share:.2f}`，Top-3 误差集中度 = `{top3_sse_pct}%`（含 `{top3_sparse}/3` 稀疏边界点）",
-            f"- **全量残差方向分布**：低估 `{counts['underestimated']}` 例 / 高估 `{counts['overestimated']}` 例 / 零 `{counts['zero']}` 例",
-            f"- **{health_note}**",
+            "", f"### {label} {names[j]} `{response}` {online.get('constraint', '')}".rstrip(),
+            f"在役公式 {active}。留簇 RMSE {info['cluster_rmse_mm']:.2f} mm，前向 RMSE {preq_text}。",
         ])
-
-        ard = rdata.get("residual_ard_summary")
-        if ard:
-            ard_parts = []
-            if ard.get("focused"):
-                ard_parts.append(f"重点拟合维度：`{', '.join(ard['focused'])}`")
-            if ard.get("moderate"):
-                ard_parts.append(f"中等敏感维度：`{', '.join(ard['moderate'])}`")
-            if ard.get("relaxed"):
-                ard_parts.append(f"已放宽维度：`{', '.join(ard['relaxed'])}`")
-            lines.append(f"- **8D 残差核 ARD 敏感度概况**：{'；'.join(ard_parts)}")
-
-        lines.extend(format_history_feedback(rdata.get("history_feedback", [])))
-
-        if signals:
-            lines.extend([
-                "",
-                "**显著全局空间聚簇残差相关性线索（Python 预计算，仅展示 |ρ| ≥ 0.20）**：",
-                "| 物理含义 | 预计算无量纲式 | ρ_res | 强度 | 方向提示 | 在役共线检查 |",
-                "|---|---|---:|:---:|---|---|",
-            ])
-            for sig in signals:
-                lines.append(
-                    f"| {sig['label']} | `{sig['expression']}` | {sig['rho_residual']:+.2f} | "
-                    f"{sig.get('strength', '有效')} | {sig['direction']} | {sig.get('collinearity_note', '无')} |"
-                )
-        else:
-            lines.append(f"- **全局残差相关性线索**：全局无显著残差相关性线索（预计算无量纲比值均满足 |ρ| < {MIN_RESIDUAL_SIGNAL_ABS_RHO:.2f}）。")
-
-        if shifts:
-            tail_counts = rdata.get("tail_group_counts", {})
-            n_u = tail_counts.get("underestimated_tail", "?")
-            n_o = tail_counts.get("overestimated_tail", "?")
-            shift_parts = [
-                f"`{s['primitive']}` ({s['standardized_shift']:+.2f}σ, {s['strength']}, 显著低估组均值{'更大' if s['standardized_shift'] > 0 else '更小'})"
-                for s in shifts
-            ]
-            lines.append(f"- **显著高误差子集原语偏移（低估端前 {n_u} 例 vs 高估端前 {n_o} 例，仅展示 |z| ≥ {SHIFT_MIN_EFFECT_Z:.1f}）**：{'；'.join(shift_parts)}")
-        else:
-            lines.append(f"- **显著高误差子集原语偏移**：正负显著误差组之间无明显几何原语偏移（|effect_z| < {SHIFT_MIN_EFFECT_Z:.1f}）。")
-
-        cases = rdata.get("top_residual_cases", [])
-        if cases:
-            lines.extend([
-                "",
-                "**Top-3 高残差断面归一化画像（无需心算比例）**：",
-                "| 样本 | 相对偏差 | 稀疏点 | 软区 | 帽盖 | 排水 | 下游壳 | 软区高程 | 偏心率 | 上游净宽 | 下游净距 |",
-                "|---:|---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|",
-            ])
-            for c in cases:
-                r = c.get("ratios", _case_dimensionless_ratios_fallback(c))
-                dir_cn = "低估" if c["residual_direction"] == "underestimated" else "高估" if c["residual_direction"] == "overestimated" else "零"
-                sparse_cn = "是" if c["is_sparse_in_prefix"] else "否"
-                rel_err = r.get("rel_err_pct")
-                if rel_err is None:
-                    obs = c.get("observed_mm", 0.0)
-                    rel_err = round(100.0 * c.get("residual_mm", 0.0) / obs) if abs(obs) > 1e-9 else 0
-                lines.append(
-                    f"| #{c['sample_index']} | {rel_err:+.0f}% ({dir_cn}) | {sparse_cn} | "
-                    f"{r['soft_pct']:.0f}% | {r['mod_pct']:.0f}% | {r['drain_pct']:.0f}% | {r.get('ds_shell_pct', 0.0):.0f}% | "
-                    f"{r['rel_elev']:.2f}H | {r['ecc_ratio']:+.2f}B | {r['us_clear_ratio']:.2f}B | {r.get('ds_clear_ratio', 0.0):.2f}B |"
-                )
-
+        if context.get("trigger"):
+            lines.append(_format_trigger_note(context, response))
+        lines.extend(_signal_table(info))
+        if online.get("summary"):
+            lines.append(online["summary"])
+        lines.extend(_case_table(label, info))
+        if info.get("history_feedback"):
+            lines.extend(format_history_feedback(info["history_feedback"][:3]))
+    if context.get("history_lines"):
+        lines.extend(["", *context["history_lines"]])
     return "\n".join(lines)
 
 
-def _case_dimensionless_ratios_fallback(case: dict) -> dict[str, float]:
-    """Compute ratios from key_primitives if a legacy context lacks pre-computed ratios."""
-    kp = case.get("key_primitives", {})
-    a_tot = kp.get("A_tot", 1.0) or 1.0
-    b_bot = kp.get("B_bot", 1.0) or 1.0
-    obs = case.get("observed_mm", 0.0)
-    res = case.get("residual_mm", 0.0)
-    return {
-        "soft_pct": round(100.0 * kp.get("A_sec", 0.0) / a_tot, 1),
-        "mod_pct": round(100.0 * kp.get("A_mod", 0.0) / a_tot, 1),
-        "drain_pct": round(100.0 * kp.get("A_drain", 0.0) / a_tot, 1),
-        "ds_shell_pct": round(100.0 * kp.get("A_ds_shell", 0.0) / a_tot, 1),
-        "rel_elev": round(kp.get("Y_c_sec", 0.0) / 74.0, 2),
-        "ecc_ratio": round(kp.get("X_c_sec", 0.0) / b_bot, 2),
-        "us_clear_ratio": round(kp.get("d_us_min", 0.0) / b_bot, 2),
-        "ds_clear_ratio": round(kp.get("d_ds_perp", 0.0) / b_bot, 2),
-        "rel_err_pct": round(100.0 * res / obs, 1) if abs(obs) > 1e-9 else 0.0,
-    }
+def render_prompt_text(context: dict) -> str:
+    template = PROMPT_TEMPLATE.read_text(encoding="utf-8")
+    if BRIEF_TOKEN in template:
+        unsafe = context.get("unsafe_standalone_denominators") or sorted(candidates.UNSAFE_STANDALONE_DENOMINATORS)
+        schema = json.dumps({key: [] for key in context["target_responses"]}, ensure_ascii=False)
+        return (template.replace(DENOMINATOR_TOKEN, ", ".join(unsafe))
+                .replace("{{RESPONSE_SCHEMA}}", schema)
+                .replace(BRIEF_TOKEN, format_diagnostic_brief(context)))
+    if CONTEXT_TOKEN in template:
+        return template.replace(CONTEXT_TOKEN, json.dumps(context, ensure_ascii=False, indent=2, allow_nan=False))
+    raise ValueError("evolution prompt must contain a diagnostic brief or context placeholder")
 
 
 def render_request(path: Path, context: dict, *, signature: str, prompt_text: str | None = None) -> None:
     if prompt_text is None:
-        template = PROMPT_TEMPLATE.read_text(encoding="utf-8")
-        if BRIEF_TOKEN in template:
-            unsafe_list = ", ".join(
-                context.get("unsafe_standalone_denominators") or sorted(candidates.UNSAFE_STANDALONE_DENOMINATORS)
-            )
-            prompt_text = template.replace(BRIEF_TOKEN, format_diagnostic_brief(context))
-            prompt_text = prompt_text.replace(DENOMINATOR_TOKEN, unsafe_list)
-        elif CONTEXT_TOKEN in template:
-            payload = json.dumps(context, ensure_ascii=False, indent=2, allow_nan=False)
-            prompt_text = template.replace(CONTEXT_TOKEN, payload)
-        else:
-            raise ValueError("evolution prompt must contain a diagnostic brief or context placeholder")
+        prompt_text = render_prompt_text(context)
     write_json(path / "context.json", context)
     write_bytes(path / "prompt.md", prompt_text.encode("utf-8"))
     write_json(path / "request_manifest.json", {
