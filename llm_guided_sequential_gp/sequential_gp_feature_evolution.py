@@ -37,7 +37,7 @@ PROMPT_TEMPLATE = Path(__file__).resolve().parent / "prompts" / "gp_feature_evol
 CONTEXT_TOKEN = "{{CONTEXT_JSON}}"
 BRIEF_TOKEN = "{{DIAGNOSTIC_BRIEF}}"
 DENOMINATOR_TOKEN = "{{UNSAFE_DENOMINATORS}}"
-REQUEST_SCHEMA_VERSION = 6
+REQUEST_SCHEMA_VERSION = 7
 DIAGNOSTIC_WINDOW = 10
 TOP_COUNT = 3
 PROPOSAL_COUNT = 2
@@ -328,7 +328,21 @@ def filter_valid_signals(raw_signals, namespace, basis, reference, *, limit=2):
     return selected
 
 
-def _prefix_diagnostics(y, residual, namespace, baseline, initial_count, hard, probes, *, horizontal):
+def primitive_ranges(reference: Mapping[str, np.ndarray] | None) -> dict[str, list[float]] | None:
+    """Summarize min/max bounds of non-constant derived primitives on the feasible reference."""
+    if not reference:
+        return None
+    ranges: dict[str, list[float]] = {}
+    for name in primitives.PRIMITIVE_METADATA:
+        if name in {"H_dam", "d_ds_perp"} or name not in reference:
+            continue
+        values = np.asarray(reference[name], dtype=float)
+        if values.size and np.isfinite(values).all():
+            ranges[name] = [round(float(values.min()), 2), round(float(values.max()), 2)]
+    return ranges or None
+
+
+def _prefix_diagnostics(y, residual, namespace, baseline, initial_count, hard, probes):
     """Summarize already revealed outcomes and existing out-of-sample errors without fitting a GP."""
     n = len(y)
     initial_count = min(initial_count, n)
@@ -375,41 +389,74 @@ def _prefix_diagnostics(y, residual, namespace, baseline, initial_count, hard, p
         probe.update(stats(catalog[probe["expression"]]))
     result = {
         "probes": probes,
+        "probe_catalog_count": len(catalog),
         "variables": variables, "selected": selected, "forward_count": len(forward),
         "prequential_count": len(errors),
         "recent_count": n - tail.start, "trimmed_count": len(hard),
     }
-    if horizontal and initial_count >= 6:
-        heights = np.asarray(namespace["secondary_height"])[:initial_count]
-        slope = np.asarray(namespace["downstream_slope"])
-        groups = np.array_split(np.argsort(heights, kind="stable"), 2)
-        if heights[groups[0][-1]] < heights[groups[1][0]]:
-            result["slope_by_height"] = [
-                {"n": len(group), "rho": _spearman_corr(slope[group], y[group])} for group in groups
-            ]
+    if initial_count >= 6:
+        ranked_init = sorted(
+            ((abs(variables[k]["rho_initial"]), k) for k in variables if variables[k]["rho_initial"] is not None),
+            reverse=True,
+        )
+        pair = [k for _, k in ranked_init[:2]]
+        grouped_trends = []
+        if len(pair) == 2:
+            raw_arrays = {
+                f"x{j}": np.asarray(namespace[name], dtype=float)[:initial_count]
+                for j, name in enumerate(gp.VARIABLES, 1)
+            }
+            y_init = np.asarray(y, dtype=float)[:initial_count]
+            for target, split in (pair, pair[::-1]):
+                values = raw_arrays[split]
+                low, high = np.array_split(np.argsort(values, kind="stable"), 2)
+                if values[low[-1]] == values[high[0]]:
+                    continue
+                grouped_trends.append({
+                    "target": target,
+                    "split": split,
+                    "low_n": int(len(low)),
+                    "high_n": int(len(high)),
+                    "low_rho": _spearman_corr(raw_arrays[target][low], y_init[low]),
+                    "high_rho": _spearman_corr(raw_arrays[target][high], y_init[high]),
+                })
+        if grouped_trends:
+            result["grouped_trends"] = grouped_trends
     return result
 
 
 def case_geometry(namespace, idx, fields):
-    """Physical units only. The two differences use the secondary zone bottom as the datum."""
+    """Physical units only."""
     values = {}
     for field in fields:
-        if field in ("H_dam-h_drain", "Y_c_sec-h_drain"):
-            value = namespace[field.split("-")[0]][idx] - namespace["h_drain"][idx]
+        if field in namespace:
+            value = namespace[field][idx]
+        elif field in candidates.ALIAS_TO_CANONICAL:
+            value = namespace[candidates.ALIAS_TO_CANONICAL[field]][idx]
+        elif "-" in field:
+            left, right = field.split("-", 1)
+            value = namespace[left][idx] - namespace[right][idx]
         else:
-            name = gp.VARIABLES[int(field[1:]) - 1] if field.startswith("x") else field
-            value = namespace[name][idx]
+            raise KeyError(field)
         values[field] = round(float(value), 3)
     return values
 
 
-def _case_fields(response, selected):
-    base = {
-        "crest_max_settlement_m": ["x4", "W_sec_mean", "X_c_sec"],
-        "dam_max_settlement_m": ["x4", "x6", "x8", "W_sec_mean"],
-        "dam_max_horizontal_displacement_m": ["x2", "x6", "H_dam-h_drain", "Y_c_sec-h_drain"],
-    }
-    return list(dict.fromkeys([*base.get(response, ()), *selected]))
+def _case_fields(selected, primitive_shifts, namespace, residual, *, limit=6):
+    """Select contrast-table columns strictly from ARD, residual shifts, and residual correlation."""
+    skip = {"H_dam", "d_ds_perp"}
+    derived = [item["primitive"] for item in primitive_shifts if item["primitive"] not in skip]
+    if len(derived) < 3:
+        scored = []
+        for name in primitives.PRIMITIVE_METADATA:
+            if name in skip or name in derived or name not in namespace:
+                continue
+            rho = _spearman_corr(namespace[name], residual)
+            if rho is not None:
+                scored.append((abs(rho), name))
+        scored.sort(reverse=True)
+        derived.extend(name for _, name in scored)
+    return list(dict.fromkeys([*selected, *derived[:3]]))[:limit]
 
 
 def response_context(rows, x, y, namespace, formulas, baseline, *, history_feedback=None,
@@ -448,11 +495,8 @@ def response_context(rows, x, y, namespace, formulas, baseline, *, history_feedb
     signals = _residual_signal_correlations(namespace, x, residual, active_columns=active_columns)
     basis = np.column_stack([np.ones(len(x)), x - x.mean(axis=0)])
     probes = filter_valid_signals(signals, namespace, basis, reference)
-    diagnostics = _prefix_diagnostics(
-        y, residual, namespace, baseline, initial_count, hard, probes,
-        horizontal=response == "dam_max_horizontal_displacement_m",
-    )
-    fields = _case_fields(response, diagnostics["selected"])
+    diagnostics = _prefix_diagnostics(y, residual, namespace, baseline, initial_count, hard, probes)
+    fields = _case_fields(diagnostics["selected"], primitive_shifts, namespace, residual)
     top_cases = []
     for idx in hard:
         top_cases.append({
@@ -524,6 +568,7 @@ def make_context(rows, x, y, namespace, active, baselines, *, target_responses=N
                                     for name in gp.VARIABLES},
         "aliases": candidates.ALIAS_TO_CANONICAL,
         "primitive_catalog": primitives.PRIMITIVE_METADATA,
+        "primitive_ranges": primitive_ranges(reference),
         "responses": {
             response: response_context(
                 rows, x, y[:, j], namespace, active[response], baselines[response],
@@ -634,22 +679,33 @@ def _rho(value):
     return "—" if value is None else f"{value:+.2f}"
 
 
-def _signal_table(info):
+def _signal_table(info, label):
     diag = info["diagnostics"]
     variables = diag["variables"]
     selected = diag["selected"]
     ranked = sorted((v["length_scale"], k) for k, v in variables.items() if v["length_scale"] is not None)
     lengths = "、".join(f"{k}={length:.2f}" for length, k in ranked[:2])
+    top_n = len(info.get("top_residual_cases") or ())
+    sparse_n = info.get("top3_sparse_count")
+    sparse_text = f"（含 {sparse_n}/{top_n} 个前缀稀疏点）" if sparse_n is not None and top_n else ""
     lines = [
-        f"最短两项 ARD 长度尺度为 {lengths or '未提供'}。留簇误差最大的三点占平方误差 {info['top3_sse_share_pct']}%。",
+        f"最短两项 ARD 长度尺度为 {lengths or '未提供'}。留簇误差最大的三点占平方误差 "
+        f"{info['top3_sse_share_pct']}%{sparse_text}。",
         "",
         "| 诊断量 | 初始响应 | 全体响应 | 留簇残差 | 去三点后留簇 | 前向残差 |",
         "|---|---:|---:|---:|---:|---:|",
     ]
-    for label, item in ([(k, variables[k]) for k in selected] + [(p["expression"], p) for p in diag["probes"]]):
+    for name, item in ([(k, variables[k]) for k in selected] + [(p["expression"], p) for p in diag["probes"]]):
         cells = [_rho(item[k]) for k in ("rho_initial", "rho_response", "rho_cluster", "rho_cluster_trimmed", "rho_forward")]
-        lines.append(f"| `{label}` | " + " | ".join(cells) + " |")
+        lines.append(f"| `{name}` | " + " | ".join(cells) + " |")
     lines.append("")
+    if not diag["probes"]:
+        total_probes = diag.get("probe_catalog_count")
+        count_text = f"已检查全部 {total_probes} 个" if total_probes else "预设"
+        lines.append(
+            f"{count_text}无量纲比值均未达展示阈值（|ρ_留簇| < {MIN_RESIDUAL_SIGNAL_ABS_RHO:.2f}）"
+            "或未通过合法性/在役去重检查。"
+        )
     ranges = []
     for k in selected:
         bounds = variables[k]["recent_range"]
@@ -658,9 +714,16 @@ def _signal_table(info):
     if ranges:
         lines.append(f"近 {diag['recent_count']} 个新增点的范围为 " + "、".join(ranges)
                      + f"。前向相关使用 {diag['forward_count']} 个已验证点。")
-    if groups := diag.get("slope_by_height"):
-        parts = "、".join(f"{_rho(g['rho'])}（{g['n']} 点）" for g in groups)
-        lines.append(f"初始点按 x6 由低到高分两组，组内 x2 与 C3 秩相关为 {parts}。没有控制其他变量，不能据此确定交互或幂次。")
+    if groups := diag.get("grouped_trends"):
+        items = [
+            f"{g['target']} 在 {g['split']} 低/高组（{g['low_n']}/{g['high_n']} 点）内与 {label} 相关 "
+            f"{_rho(g['low_rho'])} / {_rho(g['high_rho'])}"
+            for g in groups
+        ]
+        lines.append(
+            "初始点按 |ρ_初始| 最大的两项原始变量轮流中位平分（未控制其余变量，不能据此确定交互或幂次）："
+            + "；".join(items) + "。"
+        )
     for probe in diag["probes"]:
         if (rho := probe.get("max_active_rho")) is not None and abs(rho) >= ACTIVE_COLLINEARITY_WARN_RHO:
             lines.append(f"`{probe['expression']}` 与在役特征高度相关（{rho:+.2f}），注意信息重复。")
@@ -669,25 +732,53 @@ def _signal_table(info):
 
 def _case_table(label, info):
     online = info.get("online", {})
-    cases = info["top_residual_cases"][:1]
-    if not cases:
+    cases = info.get("top_residual_cases") or ()
+    examples = online.get("examples") or ()
+    if cases:
+        fields = list(cases[0]["geometry"])
+    elif examples:
+        fields = list(examples[0]["geometry"])
+    else:
         return []
-    fields = list(cases[0]["geometry"])
     rows = [
-        ("留簇 #" + str(c["sample_index"]), c["observed_mm"], c["cluster_pred_mm"], c["residual_mm"],
-         c["geometry"], online.get("cluster_material", "未记录"))
-        for c in cases
+        (
+            "留簇 #" + str(c["sample_index"]),
+            "—",
+            c["observed_mm"],
+            f"{c['cluster_pred_mm']:.1f}",
+            "—",
+            c["residual_mm"],
+            c["geometry"],
+            online.get("cluster_material", "未记录"),
+        )
+        for c in cases[:1]
     ]
-    for c in online.get("examples", ()):
-        rows.append((c["label"], c["observed_mm"], c["mean_mm"], c["error_mm"], c["geometry"], c["material"]))
+    for c in examples:
+        dist = c.get("distance_8d")
+        std = c.get("std_mm")
+        prob = c.get("probability")
+        rows.append((
+            c["label"],
+            f"{dist:.3f}" if dist is not None else "—",
+            c["observed_mm"],
+            f"{c['mean_mm']:.1f}±{std:.1f}" if std is not None else f"{c['mean_mm']:.1f}",
+            f"{prob:.0%}" if prob is not None else "—",
+            c["error_mm"],
+            c["geometry"],
+            c["material"],
+        ))
     lines = [
         "",
-        "| 响应 | 来源 | FEM mm | 预测 mm | 偏差 mm | " + " | ".join(fields) + " | 极值材料 |",
-        "|---|---|---:|---:|---:|" + "---:|" * len(fields) + "---|",
+        "| 响应 | 来源 | 距锚点 | FEM mm | 预测(±std) mm | P(可行) | 偏差 mm | "
+        + " | ".join(fields) + " | 极值材料 |",
+        "|---|---|---:|---:|---:|---:|---:|" + "---:|" * len(fields) + "---|",
     ]
-    for source, observed, predicted, residual, geo, material in rows:
+    for source, dist_s, observed, pred_s, prob_s, residual, geo, material in rows:
         values = " | ".join(f"{geo[name]:.3f}" for name in fields)
-        lines.append(f"| {label} | {source} | {observed:.1f} | {predicted:.1f} | {residual:+.1f} | {values} | {material} |")
+        lines.append(
+            f"| {label} | {source} | {dist_s} | {observed:.1f} | {pred_s} | {prob_s} | "
+            f"{residual:+.1f} | {values} | {material} |"
+        )
     return lines
 
 
@@ -700,6 +791,12 @@ def format_diagnostic_brief(context: dict) -> str:
     ]
     if (offset := context["bottom_offset_m"]) is not None:
         lines.append(f"当前断面满足 H_dam − h_drain = {offset:g} m + x4 + x6。")
+    if ranges := context.get("primitive_ranges"):
+        catalog = context.get("primitive_catalog") or primitives.PRIMITIVE_METADATA
+        lines.extend(["", "| 几何原语 | 单位 | 参考域范围 |", "|---|---|---:|"])
+        for name, bounds in ranges.items():
+            unit = (catalog.get(name) or {}).get("unit", "")
+            lines.append(f"| `{name}` | {unit} | [{bounds[0]:.2f}, {bounds[1]:.2f}] |")
     lines.extend(["", "## 3. 分响应诊断线索"])
     names = ("坝顶最大沉降", "坝体最大沉降", "坝体最大水平位移")
     for response in context["target_responses"]:
@@ -708,16 +805,18 @@ def format_diagnostic_brief(context: dict) -> str:
         info = context["responses"][response]
         online = info.get("online", {})
         active = "、".join(f"`{f['expression']}`" for f in info["current_formulas"]) or "无"
+        share = info.get("physical_signal_share_mean")
+        share_text = f"（物理核方差占比 {share:.0%}）" if info["current_formulas"] and share is not None else ""
         preq = info["prequential_rmse_mm"]
         preq_count = info["diagnostics"]["prequential_count"]
         preq_text = f"{preq:.2f} mm（{preq_count} 点）" if preq is not None else "暂缺"
         lines.extend([
             "", f"### {label} {names[j]} `{response}` {online.get('constraint', '')}".rstrip(),
-            f"在役公式 {active}。留簇 RMSE {info['cluster_rmse_mm']:.2f} mm，前向 RMSE {preq_text}。",
+            f"在役公式 {active}{share_text}。留簇 RMSE {info['cluster_rmse_mm']:.2f} mm，前向 RMSE {preq_text}。",
         ])
         if context.get("trigger"):
             lines.append(_format_trigger_note(context, response))
-        lines.extend(_signal_table(info))
+        lines.extend(_signal_table(info, label))
         if online.get("summary"):
             lines.append(online["summary"])
         lines.extend(_case_table(label, info))

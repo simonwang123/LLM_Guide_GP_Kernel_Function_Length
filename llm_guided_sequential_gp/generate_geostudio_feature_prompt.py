@@ -209,15 +209,22 @@ def _online_diagnostics(key, info, points, limit, margin, x, namespace):
         locations = Counter(_material(p, key) for p in recent)
         if set(locations) != {"未记录"}:
             summary.append("本响应极值材料分布为 " + "、".join(f"{s} {count}例" for s, count in locations.most_common()) + "。")
-    case = info["top_residual_cases"][0]
-    anchor = next((p for p in points if p.index == case["prefix_index"]), None)
+    top_cases = info.get("top_residual_cases") or ()
+    case = top_cases[0] if top_cases else None
+    anchor = next((p for p in points if p.index == case["prefix_index"]), None) if case is not None else None
+    fields = list(case["geometry"]) if case is not None else list((info.get("diagnostics") or {}).get("selected") or ())
     examples = []
-    for point, _ in contrast_pair(points, key, limit, x):
+    for point, dist in contrast_pair(points, key, limit, x):
         forecast = point.forecasts[key]
         examples.append({
             "label": point.label if point.step >= recent[0].step else "早期 " + point.label,
-            "observed_mm": forecast.observed_mm, "mean_mm": forecast.mean_mm, "error_mm": forecast.error_mm,
-            "geometry": evolution.case_geometry(namespace, point.index, case["geometry"]),
+            "observed_mm": forecast.observed_mm,
+            "mean_mm": forecast.mean_mm,
+            "std_mm": round(float(forecast.std_mm), 2),
+            "probability": round(float(forecast.probability), 4),
+            "distance_8d": round(float(dist), 3),
+            "error_mm": forecast.error_mm,
+            "geometry": evolution.case_geometry(namespace, point.index, fields),
             "material": _material(point, key),
         })
     return {
@@ -243,7 +250,9 @@ def history_section(requests: list[tuple[Path, dict]]) -> list[str]:
                 if proposal["status"] == "rejected" and proposal.get("expression"):
                     expr = proposal["expression"]
                     row = f"| {sample_count} | {label} | `{expr}` | 校验 | 拒绝，{proposal['reason']} |"
-                    best_by_key[label, expr] = (sample_count, 0, 0.0, row)
+                    prev = best_by_key.get((label, expr))
+                    if prev is None or (sample_count, 0, 0.0) > prev[:3]:
+                        best_by_key[label, expr] = (sample_count, 0, 0.0, row)
 
             verdict = policy.get(key, {})
             expressions = {f["name"]: f["expression"] for f in verdict.get("shadow_features", [])}
@@ -256,7 +265,9 @@ def history_section(requests: list[tuple[Path, dict]]) -> list[str]:
                 if expr and other:
                     rho = duplicate["candidate_pair_rho"]
                     row = f"| {sample_count} | {label} | `{expr}` | 去重 | 与 `{other}` 秩相关 {rho:+.3f}，未评分 |"
-                    best_by_key[label, expr] = (sample_count, 0, 0.0, row)
+                    prev = best_by_key.get((label, expr))
+                    if prev is None or (sample_count, 0, 0.0) > prev[:3]:
+                        best_by_key[label, expr] = (sample_count, 0, 0.0, row)
 
             for trial in verdict.get("trials", []):
                 action = trial["action"]
@@ -415,6 +426,8 @@ def render_prompt(
             saved = gp.read_json(path)
             if saved["sample_count"] < sample_count:
                 past.append((path.parent, saved))
+    if not context.get("primitive_ranges") and reference is not None:
+        context["primitive_ranges"] = evolution.primitive_ranges(reference)
     context["history_lines"] = history_section(past)
     return evolution.render_prompt_text(context)
 

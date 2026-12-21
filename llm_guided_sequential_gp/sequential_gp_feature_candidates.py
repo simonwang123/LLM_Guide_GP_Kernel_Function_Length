@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -32,7 +33,10 @@ else:
 TEMPLATE = Path(__file__).resolve().parent / "prompts" / "gp_feature_primitives.md"
 PLACEHOLDER = "{primitive_summary_table}"
 SCHEMA_TOKEN = "{response_schema}"
-MIN_CANDIDATES, MAX_CANDIDATES = 5, 6
+MIN_CANDIDATES, MAX_CANDIDATES = 2, 6
+DEFAULT_REPAIR_RETRIES = 1
+INITIAL_COLLINEARITY_THRESHOLD = 0.90
+INITIAL_COLLINEARITY_LIMIT = 10
 PROMPT_RESPONSES = dict(zip(
     ("crest_max_settlement", "body_max_settlement", "body_max_horizontal_displacement"),
     data_io.RESPONSES,
@@ -44,6 +48,7 @@ ALIAS_TO_CANONICAL["d_ds_perp"] = "secondary_right_slope_distance"
 UNIT_POWERS = {"1": 0, "m": 1, "m^2": 2}
 SYMBOL_UNITS = dict(zip(DESIGN_VARIABLES, (0, 0, 1, 1, 1, 1, 1, 1), strict=True))
 SYMBOL_UNITS.update({name: UNIT_POWERS[meta["unit"]] for name, meta in primitives.PRIMITIVE_METADATA.items()})
+DERIVED_PRIMITIVES = frozenset(primitives.PRIMITIVE_METADATA) - {"H_dam", "d_ds_perp"}
 # 局部小量在倒数中必须有独立的加法下界，例如总断面比例或分区之和。
 UNSAFE_STANDALONE_DENOMINATORS = frozenset({
     "X_c_sec", "d_us_min", "d_ds_perp",
@@ -65,6 +70,7 @@ FEASIBLE_REFERENCE_SETTINGS = {
     "max_abs_skew": FEASIBLE_MAX_ABS_SKEW,
 }
 FEASIBLE_GRID_CACHE: dict[tuple[Path, str, bool, int, int, int], dict[str, np.ndarray]] = {}
+DEFAULT_CACHE_DIR = Path(__file__).resolve().parent / "outputs" / "cache"
 REFERENCE_ABS_SPAN_FLOOR = 1e-8
 REFERENCE_REL_SPAN_FLOOR = 1e-8
 REFERENCE_TAIL_MARGIN = 0.25
@@ -255,14 +261,34 @@ def build_feasible_reference_namespace(
     n_target: int = FEASIBLE_REFERENCE_COUNT,
     seed: int = FEASIBLE_REFERENCE_SEED,
     max_draws: int = FEASIBLE_REFERENCE_MAX_DRAWS,
+    cache_dir: Path | None = DEFAULT_CACHE_DIR,
 ) -> dict[str, np.ndarray]:
-    """在设计边界内采样几何可行断面并缓存命名空间（仅纯几何计算，零有限元开销）。"""
+    """在设计边界内采样几何可行断面并缓存命名空间（复用磁盘 .npz 缓存，零有限元开销）。"""
     if not 1 <= n_target <= max_draws:
         raise ValueError("参考样本数必须为正且不能超过抽样上限")
     template = Path(config.template_path).resolve()
-    key = (template, geometry_template_sha256(template), config.include_x_aliases, n_target, seed, max_draws)
+    template_hash = geometry_template_sha256(template)
+    key = (template, template_hash, config.include_x_aliases, n_target, seed, max_draws)
     if key in FEASIBLE_GRID_CACHE:
         return FEASIBLE_GRID_CACHE[key]
+
+    required = {*DESIGN_VARIABLES, *primitives.PRIMITIVE_METADATA}
+    if config.include_x_aliases:
+        required.update(ALIAS_TO_CANONICAL)
+    cache_path = (
+        cache_dir / f"feasible_ref_{template_hash[:12]}_n{n_target}_s{seed}_d{max_draws}.npz"
+        if cache_dir is not None else None
+    )
+    if cache_path is not None and cache_path.is_file():
+        try:
+            with np.load(cache_path, allow_pickle=False) as archive:
+                cached = {name: np.asarray(archive[name], dtype=float) for name in archive.files}
+        except (OSError, ValueError):
+            cached = {}
+        if required.issubset(cached) and all(cached[name].shape == (n_target,) for name in required):
+            ref_ns = cached if config.include_x_aliases else {name: cached[name] for name in required}
+            FEASIBLE_GRID_CACHE[key] = ref_ns
+            return ref_ns
 
     rng = np.random.default_rng(seed)
     bounds = data_io.DESIGN_BOUNDS
@@ -272,6 +298,15 @@ def build_feasible_reference_namespace(
     draws = rng.uniform(lows, highs, size=(max_draws, len(DESIGN_VARIABLES)))
     ref_ns = primitives.build_feasible_formula_namespace(draws, config, n_target)
     FEASIBLE_GRID_CACHE[key] = ref_ns
+    if cache_path is not None and config.include_x_aliases:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_path.with_name(f"{cache_path.stem}.{os.getpid()}.tmp.npz")
+        try:
+            np.savez_compressed(tmp_path, **ref_ns)
+            tmp_path.replace(cache_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
     return ref_ns
 
 
@@ -337,7 +372,36 @@ def _grouped_trends(label: str, raw: pd.DataFrame, response: np.ndarray, rho: pd
     return rows
 
 
-def _initial_summary(namespace: dict[str, np.ndarray], y: np.ndarray) -> str:
+def _partial_rank_correlations(raw: pd.DataFrame, response: np.ndarray) -> pd.Series:
+    """Compute Spearman partial correlations of each raw variable controlling for the others."""
+    cols = list(raw.columns)
+    n, p = len(raw), len(cols)
+    result = pd.Series(np.nan, index=cols, dtype=float)
+    if n <= p + 2 or not np.isfinite(response).all():
+        return result
+    ranks_x = raw.rank().to_numpy(dtype=float)
+    rank_y = pd.Series(response).rank().to_numpy(dtype=float)
+    if np.std(rank_y) <= 1e-12:
+        return result
+    ones = np.ones((n, 1), dtype=float)
+    for j, col in enumerate(cols):
+        if np.std(ranks_x[:, j]) <= 1e-12:
+            continue
+        design = np.hstack((ones, np.delete(ranks_x, j, axis=1)))
+        rx = ranks_x[:, j] - design @ np.linalg.lstsq(design, ranks_x[:, j], rcond=None)[0]
+        ry = rank_y - design @ np.linalg.lstsq(design, rank_y, rcond=None)[0]
+        nx, ny = float(np.linalg.norm(rx)), float(np.linalg.norm(ry))
+        if nx > 1e-10 and ny > 1e-10:
+            result[col] = float(np.clip((rx @ ry) / (nx * ny), -1.0, 1.0))
+    return result
+
+
+def _initial_summary(
+    namespace: dict[str, np.ndarray],
+    y: np.ndarray,
+    *,
+    reference: Mapping[str, np.ndarray] | None = None,
+) -> str:
     """Describe observed geometry and FEM trends only, without a surrogate or later outcomes."""
     raw = pd.DataFrame({f"x{i}": namespace[name] for i, name in enumerate(DESIGN_VARIABLES, 1)})
     # The dam height is fixed and d_ds_perp is exactly x8. Show each quantity once.
@@ -345,7 +409,6 @@ def _initial_summary(namespace: dict[str, np.ndarray], y: np.ndarray) -> str:
     for name in primitives.PRIMITIVE_METADATA:
         if name not in {"H_dam", "d_ds_perp"}:
             geometry[name] = namespace[name]
-    geometry["Y_c_sec-h_drain"] = namespace["Y_c_sec"] - namespace["h_drain"]
     bounds = (data_io.DESIGN_BOUNDS[name] for name in DESIGN_VARIABLES)
     lines = [
         f"初始断面共 {len(y)} 个，坝高 H_dam 为 {namespace['H_dam'][0]:g} m。",
@@ -355,12 +418,11 @@ def _initial_summary(namespace: dict[str, np.ndarray], y: np.ndarray) -> str:
     if np.allclose(offsets, offsets.iloc[0], rtol=0, atol=1e-6):
         lines.append(f"这些断面满足 H_dam − h_drain = {offsets.iloc[0]:g} m + x4 + x6。")
     lines.extend([
-        "Y_c_sec-h_drain 为形心相对次堆石底面的高度，使用时须展开为高度差。",
         "",
         "| 响应 | 均值 mm | 标准差 mm | 观测范围 mm | 去两端后样本数 |",
         "|---|---:|---:|---:|---:|",
     ])
-    correlations, grouped = [], []
+    correlations, partials, grouped = [], [], []
     for j, observed in enumerate(y.T, 1):
         label = f"C{j}"
         keep = (observed > observed.min()) & (observed < observed.max())
@@ -370,25 +432,71 @@ def _initial_summary(namespace: dict[str, np.ndarray], y: np.ndarray) -> str:
         full = _response_correlations(geometry, observed)
         trimmed = _response_correlations(geometry.loc[keep], observed[keep])
         correlations.append((full, trimmed))
+        partials.append(_partial_rank_correlations(raw, observed))
         grouped.extend(_grouped_trends(label, raw, observed, full))
 
-    lines.extend([
-        "",
-        "| 几何量 | 观测范围 | C1 全体 / 去两端 | C2 全体 / 去两端 | C3 全体 / 去两端 |",
-        "|---|---:|---:|---:|---:|",
-    ])
-    for name, values in geometry.items():
-        cells = [f"{_rho_text(full[name])} / {_rho_text(trimmed[name])}" for full, trimmed in correlations]
-        lines.append(f"| `{name}` | [{values.min():.2f}, {values.max():.2f}] | " + " | ".join(cells) + " |")
     # Report overlap among inputs only. Candidate screening remains a separate step.
     matrix = geometry.corr(method="spearman")
+    has_ref = reference is not None
+    if has_ref:
+        lines.extend([
+            "",
+            "| 几何量 | 观测范围 | 参考域范围 | 最大原始\\|ρ\\| | C1 全体 / 去两端 | C2 全体 / 去两端 | C3 全体 / 去两端 |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ])
+    else:
+        lines.extend([
+            "",
+            "| 几何量 | 观测范围 | 最大原始\\|ρ\\| | C1 全体 / 去两端 | C2 全体 / 去两端 | C3 全体 / 去两端 |",
+            "|---|---:|---:|---:|---:|---:|",
+        ])
+    for name, values in geometry.items():
+        if name in raw.columns:
+            max_raw_cell = "—"
+        else:
+            raw_corrs = matrix.loc[name, raw.columns].dropna()
+            if raw_corrs.empty:
+                max_raw_cell = "—"
+            else:
+                top_raw = raw_corrs.abs().idxmax()
+                max_raw_cell = f"{abs(float(raw_corrs[top_raw])):.2f} ({top_raw})"
+        cells = [f"{_rho_text(full[name])} / {_rho_text(trimmed[name])}" for full, trimmed in correlations]
+        obs_cell = f"[{values.min():.2f}, {values.max():.2f}]"
+        if has_ref:
+            ref_vals = reference.get(name)
+            if ref_vals is None and name in ALIAS_TO_CANONICAL:
+                ref_vals = reference.get(ALIAS_TO_CANONICAL[name])
+            ref_arr = np.asarray(ref_vals, dtype=float) if ref_vals is not None else np.empty(0)
+            ref_cell = (
+                f"[{float(ref_arr.min()):.2f}, {float(ref_arr.max()):.2f}]"
+                if ref_arr.size and np.isfinite(ref_arr).all() else "—"
+            )
+            lines.append(f"| `{name}` | {obs_cell} | {ref_cell} | {max_raw_cell} | " + " | ".join(cells) + " |")
+        else:
+            lines.append(f"| `{name}` | {obs_cell} | {max_raw_cell} | " + " | ".join(cells) + " |")
+
     pairs = matrix.where(np.triu(np.ones(matrix.shape, dtype=bool), k=1)).stack()
-    strongest = pairs.abs().nlargest(5)
-    strongest = strongest[strongest > 0.95]
+    strongest = pairs.abs().nlargest(INITIAL_COLLINEARITY_LIMIT)
+    strongest = strongest[strongest > INITIAL_COLLINEARITY_THRESHOLD]
     if not strongest.empty:
         examples = "、".join(f"`{a}` 与 `{b}` {pairs[a, b]:+.3f}" for a, b in strongest.index)
-        lines.extend(["", f"几何量之间的高秩相关（绝对值超过 0.95，最多列五对）有 {examples}。"
-                      "这提示信息可能重叠，实际候选仍须单独检验。"])
+        lines.extend([
+            "",
+            f"几何量之间的高秩相关（绝对值超过 {INITIAL_COLLINEARITY_THRESHOLD:.2f}，"
+            f"最多列 {INITIAL_COLLINEARITY_LIMIT} 对）有 {examples}。"
+            "这提示信息可能重叠，实际候选仍须单独检验。",
+        ])
+    if any(series.notna().any() for series in partials):
+        lines.extend([
+            "",
+            "下表给出原始设计变量在秩空间同时控制其余 7 项后的偏秩相关（小样本自由度有限，仅用于复核边缘相关是否受混杂影响）。",
+            "",
+            "| 原始变量 | C1 偏ρ | C2 偏ρ | C3 偏ρ |",
+            "|---|---:|---:|---:|",
+        ])
+        for col in raw.columns:
+            p_cells = " | ".join(_rho_text(float(series[col])) for series in partials)
+            lines.append(f"| `{col}` | {p_cells} |")
     if grouped:
         lines.extend([
             "",
@@ -424,8 +532,12 @@ def render(initial_csv: Path, output: Path, geometry_template: Path | None = Non
     template = TEMPLATE.read_text(encoding="utf-8")
     if template.count(PLACEHOLDER) != 1 or template.count(SCHEMA_TOKEN) != 1:
         raise ValueError("物理特征模板须各含一个初始诊断与响应格式占位符")
+    reference = build_feasible_reference_namespace(config)
     schema = json.dumps({key: [] for key in PROMPT_RESPONSES}, ensure_ascii=False)
-    rendered = template.replace(PLACEHOLDER, _initial_summary(namespace, y)).replace(SCHEMA_TOKEN, schema)
+    rendered = (
+        template.replace(PLACEHOLDER, _initial_summary(namespace, y, reference=reference))
+        .replace(SCHEMA_TOKEN, schema)
+    )
     prompt = rendered.encode("utf-8")
     # 保存本地求值所需的几何快照。API 请求只使用渲染后的统计摘要。
     context = {"design_ids": design_ids, "geometry_template": str(config.template_path.resolve()),
@@ -495,14 +607,21 @@ def inspect_formula(node: ast.expr) -> FormulaShape:
         if isinstance(node.op, (ast.Add, ast.Sub)):
             if a.unit_power != b.unit_power:
                 raise ValueError("加减项量纲须一致")
-            return FormulaShape(a.unit_power, sources, nonlinear)
+            normalized = (
+                (a.normalized_primitive and not b.sources)
+                or (b.normalized_primitive and not a.sources)
+            )
+            return FormulaShape(a.unit_power, sources, nonlinear, normalized)
         if isinstance(node.op, ast.Mult):
-            return FormulaShape(a.unit_power + b.unit_power, sources, nonlinear or bool(a.sources and b.sources))
+            power = a.unit_power + b.unit_power
+            normalized = power == 0 and (
+                (a.normalized_primitive and not b.sources)
+                or (b.normalized_primitive and not a.sources)
+            )
+            return FormulaShape(power, sources, nonlinear or bool(a.sources and b.sources), normalized)
         if isinstance(node.op, ast.Div):
             power = a.unit_power - b.unit_power
-            normalized = (power == 0 and isinstance(node.left, ast.Name)
-                          and node.left.id in primitives.PRIMITIVE_METADATA
-                          and len(a.sources) == 1 and not b.sources)
+            normalized = power == 0 and bool(a.sources & DERIVED_PRIMITIVES) and not b.sources
             return FormulaShape(power, sources, nonlinear or bool(b.sources), normalized)
         if isinstance(node.op, ast.Pow):
             exponent = ast.literal_eval(node.right)
@@ -617,7 +736,10 @@ def evaluate_candidate(
     tree = ast.parse(expression, mode="eval")
     shape = inspect_formula(tree.body)
     if not (shape.normalized_primitive or (shape.nonlinear and len(shape.sources) >= 2)):
-        raise ValueError("公式需要组合多个变化量，或按提示词对衍生几何原语作无量纲化")
+        raise ValueError(
+            "公式须满足其一：用 H_dam 等常量将含衍生几何原语的表达式无量纲化，"
+            "或对至少两个变化量作非线性组合（单原始变量如 1/x2、x2**2 会被拒绝）"
+        )
 
     _check_denominators(tree, namespace, n)
     evaluator = primitives.SafeFormulaEvaluator(tuple(namespace), min_std=min_std)
@@ -691,7 +813,15 @@ def validate(request: Path, raw_reply: bytes, *, geometry_template: Path | None 
             accepted = candidates[response] = []
             accepted_by_name = {}
             for position, item in enumerate(items, 1):
-                check = {"position": position, "name": item.get("name") if isinstance(item, dict) else None}
+                check = {
+                    "position": position,
+                    "name": item.get("name") if isinstance(item, dict) else None,
+                    "expression": (
+                        item.get("expression")
+                        if isinstance(item, dict) and isinstance(item.get("expression"), str)
+                        else None
+                    ),
+                }
                 try:
                     feature, standardized = validate_candidate(item, namespace, basis, ref_namespace=ref_namespace)
                     name = feature["name"]
@@ -722,8 +852,42 @@ def validate(request: Path, raw_reply: bytes, *, geometry_template: Path | None 
     return report, output
 
 
+def _build_repair_prompt(original_prompt: str, raw_reply: str, report: dict) -> str:
+    reverse_keys = {response: key for key, response in PROMPT_RESPONSES.items()}
+    issues = [f"- {msg}" for msg in report.get("errors", ())]
+    for response, checks in (report.get("checks") or {}).items():
+        key = reverse_keys.get(response, response)
+        for check in checks:
+            if not check.get("valid"):
+                expr = check.get("expression")
+                expr_part = f" (`{expr}`)" if expr else ""
+                issues.append(
+                    f"- {key} 第 {check.get('position')} 条 `{check.get('name')}`{expr_part}："
+                    f"{check.get('reason', '校验失败')}"
+                )
+    schema = json.dumps({key: [] for key in PROMPT_RESPONSES}, ensure_ascii=False)
+    return "\n".join([
+        original_prompt.rstrip(),
+        "",
+        "---",
+        "## 上一次输出未通过本地校验，请定向修复",
+        "",
+        "未通过原因：",
+        *(issues or ["- 输出未满足 JSON 格式或数量要求"]),
+        "",
+        "上一次原始输出：",
+        raw_reply.strip(),
+        "",
+        f"请保留已通过校验的候选，仅修复或替换被拒绝项（每个响应建议 {MAX_CANDIDATES} 条，至少须有 {MIN_CANDIDATES} 条通过校验）。",
+        f"仅输出完整合法 JSON（不要代码围栏或额外说明），键严格为：{schema}",
+    ])
+
+
 def call(args: argparse.Namespace) -> tuple[dict, Path]:
     manifest, _, prompt = load_request(args.request)
+    repair_retries = int(getattr(args, "repair_retries", DEFAULT_REPAIR_RETRIES))
+    if repair_retries < 0:
+        raise ValueError("--repair-retries 不能为负")
     default_url, default_style, default_key = llm_io.PROVIDER_DEFAULTS.get(
         args.provider, (None, "chat-completions", None)
     )
@@ -732,7 +896,8 @@ def call(args: argparse.Namespace) -> tuple[dict, Path]:
         raise ValueError("需要模型、有效超时时间，以及提供商的 API 根地址和密钥环境变量名")
     style = args.api_style or default_style
     url = llm_io.endpoint(base_url, style)
-    body = llm_io.request_body(args.model, prompt.decode("utf-8"), style, {})
+    prompt_text = prompt.decode("utf-8")
+    body = llm_io.request_body(args.model, prompt_text, style, {})
     audit = {"prompt_sha256": manifest["prompt_sha256"], "provider": args.provider, "model": args.model,
              "endpoint": url, "request_body_sha256": prompt_io.digest(prompt_io.canonical_json(body))}
     if args.dry_run:
@@ -743,17 +908,53 @@ def call(args: argparse.Namespace) -> tuple[dict, Path]:
     audit_path = args.request / "api_call.json"
     with audit_path.open("x", encoding="utf-8") as stream:
         json.dump({**audit, "status": "pending"}, stream)
+    attempts: list[dict] = []
+    geometry_template = getattr(args, "geometry_template", None)
     try:
-        provider_reply, status = llm_io.post_json(url, body, key, args.timeout)
-        llm_io.write_json(args.request / "provider_response.json", provider_reply)
-        reply, provider_id, usage, model = llm_io.extract_answer(provider_reply, style)
-        report, output = validate(args.request, reply.encode("utf-8"),
-                                  geometry_template=getattr(args, "geometry_template", None))
-        audit.update(status="validated" if report["valid"] else "invalid_output", http_status=status,
-                     provider_id=provider_id, usage=usage, provider_model=model, validation_dir=str(output))
+        reply = ""
+        report: dict = {}
+        output = args.request
+        status = 0
+        provider_id = usage = model = None
+        for attempt in range(repair_retries + 1):
+            if attempt == 0:
+                current_body = body
+                provider_name = "provider_response.json"
+            else:
+                repair_prompt = _build_repair_prompt(prompt_text, reply, report)
+                (args.request / f"repair_prompt_{attempt}.md").write_text(repair_prompt, encoding="utf-8")
+                current_body = llm_io.request_body(args.model, repair_prompt, style, {})
+                provider_name = f"provider_response_repair_{attempt}.json"
+            provider_reply, status = llm_io.post_json(url, current_body, key, args.timeout)
+            llm_io.write_json(args.request / provider_name, provider_reply)
+            reply, provider_id, usage, model = llm_io.extract_answer(provider_reply, style)
+            report, output = validate(args.request, reply.encode("utf-8"), geometry_template=geometry_template)
+            attempts.append({
+                "attempt": attempt + 1,
+                "kind": "initial" if attempt == 0 else "repair",
+                "status": "validated" if report["valid"] else "invalid_output",
+                "http_status": status,
+                "provider_id": provider_id,
+                "provider_model": model,
+                "usage": usage,
+                "validation_dir": str(output),
+                "errors": list(report["errors"]),
+            })
+            if report["valid"]:
+                break
+        audit.update(
+            status="validated" if report["valid"] else "invalid_output",
+            http_status=status,
+            provider_id=provider_id,
+            usage=usage,
+            provider_model=model,
+            validation_dir=str(output),
+            repair_attempts=len(attempts) - 1,
+            attempts=attempts,
+        )
         return report, output
     except (OSError, ValueError, llm_io.APIError) as exc:
-        audit.update(status="error", error=str(exc))
+        audit.update(status="error", error=str(exc), attempts=attempts)
         raise
     finally:
         llm_io.write_json(audit_path, audit)
@@ -779,6 +980,8 @@ def main() -> int:
     send.add_argument("--api-key-env")
     send.add_argument("--geometry-template", type=Path, help="旧请求或模板迁移时指定原几何模板")
     send.add_argument("--timeout", type=float, default=120.0)
+    send.add_argument("--repair-retries", type=int, default=DEFAULT_REPAIR_RETRIES,
+                      help="校验失败时带逐条原因定向修复的重试次数")
     send.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     try:

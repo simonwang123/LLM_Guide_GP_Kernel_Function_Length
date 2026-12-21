@@ -10,9 +10,14 @@
     <option name="selectedModelId" value="auto" />
   </component>
   <component name="ChangeListManager">
-    <list default="true" id="03cc5731-443d-4c81-9cf3-31d9856830d6" name="更改" comment="修正贝叶斯优化（BO）在约束边界探索时使用的不确定性指标，避免加性 GP 的残差不确定性虚高，误导下一轮采样">
+    <list default="true" id="03cc5731-443d-4c81-9cf3-31d9856830d6" name="更改" comment="进一步修正初始阶段提示词与序贯阶段提示词">
       <change beforePath="$PROJECT_DIR$/.idea/llm-guide-gp.iml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/llm-guide-gp.iml" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/generate_geostudio_feature_prompt.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/generate_geostudio_feature_prompt.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/prompts/gp_feature_evolution.md" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/prompts/gp_feature_evolution.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/prompts/gp_feature_primitives.md" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/prompts/gp_feature_primitives.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_feature_candidates.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_feature_candidates.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_feature_evolution.py" beforeDir="false" afterPath="$PROJECT_DIR$/llm_guided_sequential_gp/sequential_gp_feature_evolution.py" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -25,7 +30,7 @@
     </persistenceIdMap>
   </component>
   <component name="EmbeddingIndexingInfo">
-    <option name="cachedIndexableFilesCount" value="679" />
+    <option name="cachedIndexableFilesCount" value="680" />
   </component>
   <component name="FileTemplateManagerImpl">
     <option name="RECENT_TEMPLATES">
@@ -55,23 +60,23 @@
   </component>
   <component name="NextEditCompletionFeaturesState">
     <decayedCancelled>
-      <entry key="MS100" value="1.0" />
-      <entry key="MS500" value="1.000000443688347" />
-      <entry key="S2" value="1.0417900861172211" />
-      <entry key="S5" value="1.4854169181920776" />
-      <entry key="S10" value="2.1728110267546534" />
-      <entry key="S30" value="3.177530585780848" />
-      <entry key="S60" value="3.553398214853212" />
-      <entry key="M2" value="3.7670189135028735" />
-      <entry key="M5" value="3.904367331247883" />
-      <entry key="M10" value="3.9522537936092164" />
-      <entry key="M15" value="3.975865235864233" />
-      <entry key="M30" value="4.128042410289273" />
-      <entry key="H1" value="4.631758954174432" />
-      <entry key="H2" value="5.37045197883245" />
-      <entry key="H4" value="6.028378088027955" />
-      <entry key="D1" value="12.229941999632665" />
-      <entry key="W1" value="117.02016977698553" />
+      <entry key="MS100" value="1.0000002878691154" />
+      <entry key="MS500" value="1.154683588735298" />
+      <entry key="S2" value="3.807311134972593" />
+      <entry key="S5" value="9.581752433436858" />
+      <entry key="S10" value="17.63635451188381" />
+      <entry key="S30" value="33.16146558885587" />
+      <entry key="S60" value="41.83806023683596" />
+      <entry key="M2" value="49.504008056074824" />
+      <entry key="M5" value="56.89721607846453" />
+      <entry key="M10" value="60.169295523422804" />
+      <entry key="M15" value="61.38505442888284" />
+      <entry key="M30" value="62.78762926476473" />
+      <entry key="H1" value="63.9346425364204" />
+      <entry key="H2" value="65.00626299728802" />
+      <entry key="H4" value="65.83972264445126" />
+      <entry key="D1" value="72.18904934312529" />
+      <entry key="W1" value="176.99171856357458" />
     </decayedCancelled>
     <decayedSelected>
       <entry key="MS100" value="0.0" />
@@ -93,23 +98,23 @@
       <entry key="W1" value="0.0" />
     </decayedSelected>
     <decayedShown>
-      <entry key="MS100" value="0.9659363289248456" />
-      <entry key="MS500" value="0.9930929347559689" />
-      <entry key="S2" value="1.0399520100571036" />
-      <entry key="S5" value="1.4842268589845322" />
-      <entry key="S10" value="2.171865392181648" />
-      <entry key="S30" value="3.177045397599218" />
-      <entry key="S60" value="3.5531239174870004" />
-      <entry key="M2" value="3.7668727645986255" />
-      <entry key="M5" value="3.9043065582448033" />
-      <entry key="M10" value="3.9522229966471785" />
-      <entry key="M15" value="3.9758444099100676" />
-      <entry key="M30" value="4.128028094420271" />
-      <entry key="H1" value="4.631740735748996" />
-      <entry key="H2" value="5.370432480850245" />
-      <entry key="H4" value="6.028363135592674" />
-      <entry key="D1" value="12.229935332931886" />
-      <entry key="W1" value="117.02016433246064" />
+      <entry key="MS100" value="0.965936607177382" />
+      <entry key="MS500" value="1.146521956172633" />
+      <entry key="S2" value="3.799316262523975" />
+      <entry key="S5" value="9.573118098636014" />
+      <entry key="S10" value="17.628113169844042" />
+      <entry key="S30" value="33.15549235355809" />
+      <entry key="S60" value="41.83184337199333" />
+      <entry key="M2" value="49.497820795866666" />
+      <entry key="M5" value="56.89309292901432" />
+      <entry key="M10" value="60.16682102563056" />
+      <entry key="M15" value="61.383299051289164" />
+      <entry key="M30" value="62.786691336814904" />
+      <entry key="H1" value="63.93414791583293" />
+      <entry key="H2" value="65.00600153892151" />
+      <entry key="H4" value="65.83958571264641" />
+      <entry key="D1" value="72.18902219983342" />
+      <entry key="W1" value="176.99171019025695" />
     </decayedShown>
   </component>
   <component name="ProjectColorInfo">{
@@ -214,7 +219,8 @@
       <workItem from="1796472728841" duration="26121000" />
       <workItem from="1796802615164" duration="3123000" />
       <workItem from="1797135208476" duration="6038000" />
-      <workItem from="1797486441689" duration="5507000" />
+      <workItem from="1797486441689" duration="8252000" />
+      <workItem from="1797574342936" duration="11712000" />
     </task>
     <task id="LOCAL-00001" summary="LLM引导高斯过程建模，具体是通过改变核函数长度尺度先验来引导GP代理模型构建">
       <option name="closed" value="true" />
@@ -376,7 +382,15 @@
       <option name="project" value="LOCAL" />
       <updated>1796640957319</updated>
     </task>
-    <option name="localTasksCounter" value="21" />
+    <task id="LOCAL-00021" summary="进一步修正初始阶段提示词与序贯阶段提示词">
+      <option name="closed" value="true" />
+      <created>1797574836303</created>
+      <option name="number" value="00021" />
+      <option name="presentableId" value="LOCAL-00021" />
+      <option name="project" value="LOCAL" />
+      <updated>1797574836303</updated>
+    </task>
+    <option name="localTasksCounter" value="22" />
     <servers />
   </component>
   <component name="TypeScriptGeneratedFilesManager">
@@ -425,7 +439,8 @@
     <MESSAGE value="上一个版本实验效果非常差，所以我尽可能去除了多余的超参数，让方法变得简洁" />
     <MESSAGE value="给大模型的提示词进行优化（特征进化提示词奥卡姆化 + SCBO 重启跨盆地跳出模式）" />
     <MESSAGE value="修正贝叶斯优化（BO）在约束边界探索时使用的不确定性指标，避免加性 GP 的残差不确定性虚高，误导下一轮采样" />
-    <option name="LAST_COMMIT_MESSAGE" value="修正贝叶斯优化（BO）在约束边界探索时使用的不确定性指标，避免加性 GP 的残差不确定性虚高，误导下一轮采样" />
+    <MESSAGE value="进一步修正初始阶段提示词与序贯阶段提示词" />
+    <option name="LAST_COMMIT_MESSAGE" value="进一步修正初始阶段提示词与序贯阶段提示词" />
   </component>
   <component name="com.intellij.coverage.CoverageDataManagerImpl">
     <SUITE FILE_PATH="coverage/LLM_Guide_GP$test11111.coverage" NAME="test11111 覆盖结果" MODIFIED="1796463267221" SOURCE_PROVIDER="com.intellij.coverage.DefaultCoverageFileProvider" RUNNER="coverage.py" COVERAGE_BY_TEST_ENABLED="false" COVERAGE_TRACING_ENABLED="false" WORKING_DIRECTORY="$PROJECT_DIR$" />

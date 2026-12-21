@@ -8,6 +8,7 @@
       <excludeFolder url="file://$MODULE_DIR$/work" />
       <excludeFolder url="file://$MODULE_DIR$/ontology" />
       <excludeFolder url="file://$MODULE_DIR$/ForGroupMeeting_NotReal" />
+      <excludeFolder url="file://$MODULE_DIR$/figures" />
     </content>
     <orderEntry type="jdk" jdkName="uv (LLM_Guide_GP)" jdkType="Python SDK" />
     <orderEntry type="sourceFolder" forTests="false" />
